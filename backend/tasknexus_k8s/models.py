@@ -4,6 +4,56 @@ from projects.models import Project
 from users.models import User
 
 
+class K8sGitLabSyncSource(models.Model):
+    class MissingPolicies(models.TextChoices):
+        DISABLE = "disable", "自动停用"
+        KEEP = "keep", "保留不变"
+        DELETE = "delete", "自动删除"
+
+    class SyncStatuses(models.TextChoices):
+        IDLE = "idle", "未同步"
+        SUCCEEDED = "succeeded", "同步成功"
+        SKIPPED = "skipped", "无变更"
+        FAILED = "failed", "同步失败"
+
+    name = models.CharField(max_length=128)
+    slug = models.SlugField(max_length=64, unique=True)
+    gitlab_base_url = models.CharField(max_length=512)
+    repository_path = models.CharField(max_length=512)
+    branch = models.CharField(max_length=128, default="main")
+    file_path = models.CharField(max_length=512, default="k8s/config")
+    encrypted_access_token = models.TextField(blank=True, default="")
+    verify_ssl = models.BooleanField(default=True)
+    context_include = models.JSONField(default=list, blank=True)
+    context_exclude = models.JSONField(default=list, blank=True)
+    missing_context_policy = models.CharField(
+        max_length=16,
+        choices=MissingPolicies.choices,
+        default=MissingPolicies.DISABLE,
+    )
+    auto_test_connection = models.BooleanField(default=True)
+    default_verify_cluster_ssl = models.BooleanField(default=True)
+    last_commit_sha = models.CharField(max_length=64, blank=True, default="")
+    last_content_sha256 = models.CharField(max_length=64, blank=True, default="")
+    last_sync_status = models.CharField(
+        max_length=16,
+        choices=SyncStatuses.choices,
+        default=SyncStatuses.IDLE,
+    )
+    last_sync_summary = models.CharField(max_length=512, blank=True, default="")
+    last_sync_error = models.TextField(blank=True, default="")
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+    enabled = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name", "id"]
+
+    def __str__(self) -> str:
+        return f"K8sGitLabSyncSource<{self.slug}>"
+
+
 class K8sCluster(models.Model):
     class Environments(models.TextChoices):
         DEV = "dev", "DEV"
@@ -45,6 +95,16 @@ class K8sCluster(models.Model):
     last_node_count = models.PositiveIntegerField(default=0)
     last_latency_ms = models.PositiveIntegerField(null=True, blank=True)
     last_checked_at = models.DateTimeField(null=True, blank=True)
+    sync_source = models.ForeignKey(
+        K8sGitLabSyncSource,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="clusters",
+    )
+    synced_context = models.CharField(max_length=255, blank=True, default="")
+    synced_content_sha256 = models.CharField(max_length=64, blank=True, default="")
+    last_synced_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

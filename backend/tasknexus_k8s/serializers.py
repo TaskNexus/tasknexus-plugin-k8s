@@ -6,7 +6,95 @@ from plugin_system.crypto import encrypt_secret
 from users.display import get_user_display_name
 
 from .client import extract_kubeconfig_metadata
-from .models import K8sAuditLog, K8sCluster, K8sProjectNamespaceBinding
+from .models import K8sAuditLog, K8sCluster, K8sGitLabSyncSource, K8sProjectNamespaceBinding
+
+
+class K8sGitLabSyncSourceSerializer(serializers.ModelSerializer):
+    access_token = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    has_access_token = serializers.SerializerMethodField()
+    cluster_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = K8sGitLabSyncSource
+        fields = [
+            "id",
+            "name",
+            "slug",
+            "gitlab_base_url",
+            "repository_path",
+            "branch",
+            "file_path",
+            "access_token",
+            "has_access_token",
+            "verify_ssl",
+            "context_include",
+            "context_exclude",
+            "missing_context_policy",
+            "auto_test_connection",
+            "default_verify_cluster_ssl",
+            "last_commit_sha",
+            "last_sync_status",
+            "last_sync_summary",
+            "last_sync_error",
+            "last_synced_at",
+            "enabled",
+            "cluster_count",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "has_access_token",
+            "last_commit_sha",
+            "last_sync_status",
+            "last_sync_summary",
+            "last_sync_error",
+            "last_synced_at",
+            "cluster_count",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_has_access_token(self, instance: K8sGitLabSyncSource) -> bool:
+        return bool(instance.encrypted_access_token)
+
+    def get_cluster_count(self, instance: K8sGitLabSyncSource) -> int:
+        return instance.clusters.count()
+
+    def validate_gitlab_base_url(self, value: str) -> str:
+        cleaned = str(value or "").strip().rstrip("/")
+        if not cleaned.startswith(("http://", "https://")):
+            raise serializers.ValidationError("GitLab 地址必须以 http:// 或 https:// 开头。")
+        return cleaned
+
+    def validate_context_include(self, value: object) -> list[str]:
+        if value in (None, ""):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("包含 Context 规则必须是字符串数组。")
+        return [str(item).strip() for item in value if str(item).strip()]
+
+    def validate_context_exclude(self, value: object) -> list[str]:
+        if value in (None, ""):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("排除 Context 规则必须是字符串数组。")
+        return [str(item).strip() for item in value if str(item).strip()]
+
+    def create(self, validated_data: dict) -> K8sGitLabSyncSource:
+        access_token = validated_data.pop("access_token", "")
+        if access_token:
+            validated_data["encrypted_access_token"] = encrypt_secret(access_token)
+        return K8sGitLabSyncSource.objects.create(**validated_data)
+
+    def update(self, instance: K8sGitLabSyncSource, validated_data: dict) -> K8sGitLabSyncSource:
+        access_token = validated_data.pop("access_token", None)
+        if access_token:
+            instance.encrypted_access_token = encrypt_secret(access_token)
+        for field_name, field_value in validated_data.items():
+            setattr(instance, field_name, field_value)
+        instance.save()
+        return instance
 
 
 class K8sClusterSerializer(serializers.ModelSerializer):
@@ -17,6 +105,7 @@ class K8sClusterSerializer(serializers.ModelSerializer):
     has_token = serializers.SerializerMethodField()
     has_ca_cert = serializers.SerializerMethodField()
     project_binding_count = serializers.SerializerMethodField()
+    sync_source_name = serializers.SerializerMethodField()
 
     class Meta:
         model = K8sCluster
@@ -46,6 +135,10 @@ class K8sClusterSerializer(serializers.ModelSerializer):
             "last_latency_ms",
             "last_checked_at",
             "project_binding_count",
+            "sync_source",
+            "sync_source_name",
+            "synced_context",
+            "last_synced_at",
             "created_at",
             "updated_at",
         ]
@@ -59,6 +152,10 @@ class K8sClusterSerializer(serializers.ModelSerializer):
             "last_latency_ms",
             "last_checked_at",
             "project_binding_count",
+            "sync_source",
+            "sync_source_name",
+            "synced_context",
+            "last_synced_at",
             "created_at",
             "updated_at",
         ]
@@ -74,6 +171,9 @@ class K8sClusterSerializer(serializers.ModelSerializer):
 
     def get_project_binding_count(self, instance: K8sCluster) -> int:
         return instance.project_bindings.count()
+
+    def get_sync_source_name(self, instance: K8sCluster) -> str:
+        return instance.sync_source.name if instance.sync_source else ""
 
     def validate(self, attrs: dict) -> dict:
         auth_type = attrs.get("auth_type", self.instance.auth_type if self.instance else K8sCluster.AuthTypes.KUBECONFIG)

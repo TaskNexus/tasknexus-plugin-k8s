@@ -16,6 +16,7 @@ import {
   Switch,
   Textarea,
   errorMessage,
+  formatRelative,
   toast,
   useProjects,
   type PluginGeneralSettingsSectionProps,
@@ -27,6 +28,9 @@ import {
   type K8sCluster,
   type K8sClusterPayload,
   type K8sEnvironment,
+  type K8sGitLabSyncSource,
+  type K8sGitLabSyncSourcePayload,
+  type K8sMissingContextPolicy,
 } from '@/service/k8s-api'
 
 const ENV_TONE: Record<Exclude<K8sEnvironment, ''>, 'red' | 'orange' | 'blue' | 'gray'> = {
@@ -96,10 +100,73 @@ function createInitialForm(cluster?: K8sCluster): ClusterFormState {
   }
 }
 
+type SyncSourceFormState = {
+  name: string
+  slug: string
+  gitlab_base_url: string
+  repository_path: string
+  branch: string
+  file_path: string
+  access_token: string
+  verify_ssl: boolean
+  context_include: string
+  context_exclude: string
+  missing_context_policy: K8sMissingContextPolicy
+  auto_test_connection: boolean
+  default_verify_cluster_ssl: boolean
+}
+
+function createInitialSyncForm(source?: K8sGitLabSyncSource): SyncSourceFormState {
+  if (!source) {
+    return {
+      name: '',
+      slug: '',
+      gitlab_base_url: '',
+      repository_path: '',
+      branch: 'main',
+      file_path: 'k8s/config',
+      access_token: '',
+      verify_ssl: true,
+      context_include: '',
+      context_exclude: '',
+      missing_context_policy: 'disable',
+      auto_test_connection: true,
+      default_verify_cluster_ssl: true,
+    }
+  }
+  return {
+    name: source.name,
+    slug: source.slug,
+    gitlab_base_url: source.gitlab_base_url,
+    repository_path: source.repository_path,
+    branch: source.branch,
+    file_path: source.file_path,
+    access_token: '',
+    verify_ssl: source.verify_ssl,
+    context_include: (source.context_include ?? []).join(', '),
+    context_exclude: (source.context_exclude ?? []).join(', '),
+    missing_context_policy: source.missing_context_policy,
+    auto_test_connection: source.auto_test_connection,
+    default_verify_cluster_ssl: source.default_verify_cluster_ssl,
+  }
+}
+
+function parsePatternText(raw: string): string[] {
+  return raw
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
 export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionProps) {
   const queryClient = useQueryClient()
   const projectsQuery = useProjects()
   const projects = projectsQuery.data ?? []
+
+  const [syncDrawerOpen, setSyncDrawerOpen] = useState(false)
+  const [editingSyncSource, setEditingSyncSource] = useState<K8sGitLabSyncSource | null>(null)
+  const [syncForm, setSyncForm] = useState<SyncSourceFormState>(() => createInitialSyncForm())
+  const [syncingSourceId, setSyncingSourceId] = useState<number | null>(null)
 
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [editingCluster, setEditingCluster] = useState<K8sCluster | null>(null)
@@ -114,6 +181,11 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
   const [bindingAllowExec, setBindingAllowExec] = useState(true)
   const [bindingAllowAiWrite, setBindingAllowAiWrite] = useState(false)
 
+  const syncSourcesQuery = useQuery({
+    queryKey: k8sKeys.syncSources(),
+    queryFn: () => k8sApi.listSyncSources(),
+  })
+
   const clustersQuery = useQuery({
     queryKey: k8sKeys.clusters(),
     queryFn: () => k8sApi.listClusters(),
@@ -126,6 +198,61 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
 
   const refreshAll = () => {
     void queryClient.invalidateQueries({ queryKey: k8sKeys.all })
+  }
+
+  const saveSyncSourceMutation = useMutation({
+    mutationFn: () => {
+      const payload: K8sGitLabSyncSourcePayload = {
+        name: syncForm.name.trim(),
+        slug: syncForm.slug.trim(),
+        gitlab_base_url: syncForm.gitlab_base_url.trim(),
+        repository_path: syncForm.repository_path.trim(),
+        branch: syncForm.branch.trim() || 'main',
+        file_path: syncForm.file_path.trim() || 'k8s/config',
+        verify_ssl: syncForm.verify_ssl,
+        context_include: parsePatternText(syncForm.context_include),
+        context_exclude: parsePatternText(syncForm.context_exclude),
+        missing_context_policy: syncForm.missing_context_policy,
+        auto_test_connection: syncForm.auto_test_connection,
+        default_verify_cluster_ssl: syncForm.default_verify_cluster_ssl,
+      }
+      if (syncForm.access_token.trim()) {
+        payload.access_token = syncForm.access_token.trim()
+      }
+      if (editingSyncSource) {
+        return k8sApi.updateSyncSource(editingSyncSource.id, payload)
+      }
+      return k8sApi.createSyncSource(payload)
+    },
+    onSuccess: () => {
+      toast.success(editingSyncSource ? 'GitLab 同步源已更新。' : 'GitLab 同步源已添加。')
+      setSyncDrawerOpen(false)
+      refreshAll()
+    },
+    onError: (error) => toast.error(errorMessage(error, '保存 GitLab 同步源失败。')),
+  })
+
+  const deleteSyncSourceMutation = useMutation({
+    mutationFn: (sourceId: number) => k8sApi.deleteSyncSource(sourceId),
+    onSuccess: () => {
+      toast.success('已移除 GitLab 同步源。')
+      refreshAll()
+    },
+    onError: (error) => toast.error(errorMessage(error, '移除 GitLab 同步源失败。')),
+  })
+
+  const handleTriggerSync = async (source: K8sGitLabSyncSource, force = false) => {
+    setSyncingSourceId(source.id)
+    try {
+      const response = await k8sApi.triggerSyncSource(source.id, force)
+      toast.success(`${source.name}：${response.result.summary}`)
+      refreshAll()
+    } catch (error) {
+      toast.error(errorMessage(error, '从 GitLab 同步集群失败。'))
+      refreshAll()
+    } finally {
+      setSyncingSourceId(null)
+    }
   }
 
   const saveClusterMutation = useMutation({
@@ -249,11 +376,129 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
     }
   }
 
+  const syncSources = syncSourcesQuery.data ?? []
   const clusters = clustersQuery.data ?? []
   const bindings = bindingsQuery.data ?? []
 
   return (
     <div className="flex flex-col gap-6">
+      <Card className="overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-divider-regular px-4 py-3">
+          <div>
+            <h3 className="text-sm font-semibold text-text-primary">
+              GitLab 同步源 ({syncSources.length})
+            </h3>
+            <p className="mt-0.5 text-xs text-text-tertiary">
+              手动从 GitLab 仓库拉取多 Context kubeconfig 并自动拆包加密同步，完整保留手动设置的集群名称与项目授权。
+            </p>
+          </div>
+          <Button
+            size="small"
+            variant="secondary"
+            onClick={() => {
+              setEditingSyncSource(null)
+              setSyncForm(createInitialSyncForm())
+              setSyncDrawerOpen(true)
+            }}
+          >
+            <span className="icon-[ri--git-branch-line] mr-1 h-4 w-4" />
+            添加 GitLab 同步源
+          </Button>
+        </div>
+
+        {syncSources.length === 0 ? (
+          <div className="px-4 py-6 text-center text-xs text-text-tertiary">
+            尚未配置 GitLab 同步源，点击右上角添加后可一键同步仓库中的最新 kubeconfig 集群。
+          </div>
+        ) : (
+          <div className="divide-y divide-divider-subtle">
+            {syncSources.map((source) => (
+              <div key={source.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div className="flex flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-text-primary">{source.name}</span>
+                    <Badge
+                      tone={
+                        source.last_sync_status === 'succeeded'
+                          ? 'green'
+                          : source.last_sync_status === 'failed'
+                            ? 'red'
+                            : source.last_sync_status === 'skipped'
+                              ? 'blue'
+                              : 'gray'
+                      }
+                      size="small"
+                    >
+                      {source.last_sync_status === 'succeeded'
+                        ? '同步成功'
+                        : source.last_sync_status === 'failed'
+                          ? '同步失败'
+                          : source.last_sync_status === 'skipped'
+                            ? '无变更'
+                            : '未同步'}
+                    </Badge>
+                    <Badge tone="gray" size="small">
+                      已关联 {source.cluster_count} 个集群
+                    </Badge>
+                  </div>
+                  <div className="text-xs text-text-secondary">
+                    {source.gitlab_base_url} · {source.repository_path} ({source.branch} : {source.file_path})
+                  </div>
+                  {source.last_sync_summary ? (
+                    <div
+                      className={`text-xs ${
+                        source.last_sync_status === 'failed' ? 'text-text-destructive' : 'text-text-tertiary'
+                      }`}
+                    >
+                      {source.last_sync_summary}
+                      {source.last_commit_sha ? ` · Commit ${source.last_commit_sha.slice(0, 8)}` : ''}
+                      {source.last_synced_at ? ` · ${formatRelative(source.last_synced_at)}` : ''}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="small"
+                    loading={syncingSourceId === source.id}
+                    onClick={() => void handleTriggerSync(source, false)}
+                  >
+                    <span className="icon-[ri--refresh-line] mr-1 h-4 w-4" />
+                    立即同步
+                  </Button>
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    loading={syncingSourceId === source.id}
+                    onClick={() => void handleTriggerSync(source, true)}
+                  >
+                    强制刷新
+                  </Button>
+                  <Button
+                    size="small"
+                    variant="ghost"
+                    onClick={() => {
+                      setEditingSyncSource(source)
+                      setSyncForm(createInitialSyncForm(source))
+                      setSyncDrawerOpen(true)
+                    }}
+                  >
+                    编辑
+                  </Button>
+                  <Button
+                    size="small"
+                    variant="ghost"
+                    tone="destructive"
+                    onClick={() => deleteSyncSourceMutation.mutate(source.id)}
+                  >
+                    删除
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-text-primary">已接入集群 ({clusters.length})</h3>
@@ -347,6 +592,16 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                   <Badge tone="gray" size="small">
                     已授权 {cluster.project_binding_count} 个项目
                   </Badge>
+                  {cluster.sync_source_name ? (
+                    <Badge tone="blue" size="small">
+                      GitLab 同步 · {cluster.synced_context || cluster.kube_context}
+                    </Badge>
+                  ) : null}
+                  {!cluster.enabled ? (
+                    <Badge tone="red" size="small">
+                      已停用
+                    </Badge>
+                  ) : null}
                 </div>
               </div>
             </Card>
@@ -451,6 +706,125 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
           </table>
         </div>
       </Card>
+
+      <Drawer
+        open={syncDrawerOpen}
+        onOpenChange={setSyncDrawerOpen}
+        title={editingSyncSource ? `编辑 GitLab 同步源 · ${editingSyncSource.name}` : '添加 GitLab 同步源'}
+        description="点击「立即同步」后，将通过 GitLab API 读取指定 kubeconfig 文件并按 Context 自动拆分为独立加密集群。"
+        width={520}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setSyncDrawerOpen(false)}>
+              取消
+            </Button>
+            <Button loading={saveSyncSourceMutation.isPending} onClick={() => saveSyncSourceMutation.mutate()}>
+              保存同步源
+            </Button>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="同步源名称" required>
+              <Input
+                value={syncForm.name}
+                onChange={(event) => setSyncForm((current) => ({ ...current, name: event.target.value }))}
+                placeholder="例如：GEM 发布集群配置"
+              />
+            </Field>
+            <Field label="唯一标识（slug）" required>
+              <Input
+                value={syncForm.slug}
+                onChange={(event) => setSyncForm((current) => ({ ...current, slug: event.target.value }))}
+                placeholder="例如：gem-publish"
+              />
+            </Field>
+          </div>
+          <Field label="GitLab 地址" required>
+            <Input
+              value={syncForm.gitlab_base_url}
+              onChange={(event) => setSyncForm((current) => ({ ...current, gitlab_base_url: event.target.value }))}
+              placeholder="http://git.gem.io"
+            />
+          </Field>
+          <Field label="仓库路径或项目 ID" required>
+            <Input
+              value={syncForm.repository_path}
+              onChange={(event) => setSyncForm((current) => ({ ...current, repository_path: event.target.value }))}
+              placeholder="tasknexus/tasknexus-gem-publish"
+            />
+          </Field>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="分支">
+              <Input
+                value={syncForm.branch}
+                onChange={(event) => setSyncForm((current) => ({ ...current, branch: event.target.value }))}
+                placeholder="main"
+              />
+            </Field>
+            <Field label="Kubeconfig 文件路径">
+              <Input
+                value={syncForm.file_path}
+                onChange={(event) => setSyncForm((current) => ({ ...current, file_path: event.target.value }))}
+                placeholder="k8s/config"
+              />
+            </Field>
+          </div>
+          <Field label="GitLab Access Token（需 read_repository 或 read_api）">
+            <Input
+              type="password"
+              value={syncForm.access_token}
+              onChange={(event) => setSyncForm((current) => ({ ...current, access_token: event.target.value }))}
+              placeholder={editingSyncSource?.has_access_token ? '已加密存储，留空保持不变...' : '输入 GitLab Personal / Project Token'}
+            />
+          </Field>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="仅包含 Context（逗号分隔，留空同步全部）">
+              <Input
+                value={syncForm.context_include}
+                onChange={(event) => setSyncForm((current) => ({ ...current, context_include: event.target.value }))}
+                placeholder="例如：internal, *-test"
+              />
+            </Field>
+            <Field label="排除 Context（逗号分隔，可选）">
+              <Input
+                value={syncForm.context_exclude}
+                onChange={(event) => setSyncForm((current) => ({ ...current, context_exclude: event.target.value }))}
+                placeholder="例如：deprecated-*"
+              />
+            </Field>
+          </div>
+          <Field label="远端移除旧 Context 时的处理策略">
+            <SegmentedControl
+              value={syncForm.missing_context_policy}
+              onChange={(value) => setSyncForm((current) => ({ ...current, missing_context_policy: value }))}
+              options={[
+                { value: 'disable', label: '自动停用' },
+                { value: 'keep', label: '保留不变' },
+                { value: 'delete', label: '自动删除' },
+              ]}
+            />
+          </Field>
+          <div className="flex flex-col gap-2.5 rounded-lg border border-divider-regular bg-background-section p-3">
+            <Switch
+              checked={syncForm.auto_test_connection}
+              onChange={(checked) => setSyncForm((current) => ({ ...current, auto_test_connection: checked }))}
+              label="新增或变更集群后自动测试连通性"
+            />
+            <Switch
+              checked={syncForm.verify_ssl}
+              onChange={(checked) => setSyncForm((current) => ({ ...current, verify_ssl: checked }))}
+              label="校验 GitLab HTTPS 证书"
+            />
+            <Switch
+              checked={syncForm.default_verify_cluster_ssl}
+              onChange={(checked) => setSyncForm((current) => ({ ...current, default_verify_cluster_ssl: checked }))}
+              label="新建集群默认校验 K8s API TLS 证书"
+            />
+          </div>
+        </div>
+      </Drawer>
 
       <Drawer
         open={drawerOpen}

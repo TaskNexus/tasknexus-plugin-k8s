@@ -3,6 +3,73 @@ import { http, listOf, tokenStorage, type Paginated } from '@tasknexus/plugin-sd
 export type K8sEnvironment = '' | 'dev' | 'test' | 'staging' | 'prod'
 export type K8sAuthType = 'kubeconfig' | 'token' | 'in_cluster'
 export type K8sWorkloadKind = 'Deployment' | 'StatefulSet' | 'DaemonSet'
+export type K8sMissingContextPolicy = 'disable' | 'keep' | 'delete'
+export type K8sSyncStatus = 'idle' | 'succeeded' | 'skipped' | 'failed'
+
+export type K8sGitLabSyncSource = {
+  id: number
+  name: string
+  slug: string
+  gitlab_base_url: string
+  repository_path: string
+  branch: string
+  file_path: string
+  has_access_token: boolean
+  verify_ssl: boolean
+  context_include: string[]
+  context_exclude: string[]
+  missing_context_policy: K8sMissingContextPolicy
+  auto_test_connection: boolean
+  default_verify_cluster_ssl: boolean
+  last_commit_sha: string
+  last_sync_status: K8sSyncStatus
+  last_sync_summary: string
+  last_sync_error: string
+  last_synced_at: string | null
+  enabled: boolean
+  cluster_count: number
+  created_at: string
+  updated_at: string
+}
+
+export type K8sGitLabSyncSourcePayload = {
+  name: string
+  slug: string
+  gitlab_base_url: string
+  repository_path: string
+  branch?: string
+  file_path?: string
+  access_token?: string
+  verify_ssl?: boolean
+  context_include?: string[]
+  context_exclude?: string[]
+  missing_context_policy?: K8sMissingContextPolicy
+  auto_test_connection?: boolean
+  default_verify_cluster_ssl?: boolean
+  enabled?: boolean
+}
+
+export type K8sSyncTriggerResult = {
+  source: K8sGitLabSyncSource
+  result: {
+    status: string
+    commit_sha: string
+    created: string[]
+    updated: string[]
+    unchanged: string[]
+    disabled: string[]
+    deleted: string[]
+    summary: string
+    connection_checks: Array<{
+      cluster: string
+      connected: boolean
+      version?: string
+      node_count?: number
+      latency_ms?: number
+      error?: string
+    }>
+  }
+}
 
 export type K8sCluster = {
   id: number
@@ -27,6 +94,10 @@ export type K8sCluster = {
   last_latency_ms: number | null
   last_checked_at: string | null
   project_binding_count: number
+  sync_source: number | null
+  sync_source_name: string
+  synced_context: string
+  last_synced_at: string | null
   created_at: string
   updated_at: string
 }
@@ -290,6 +361,7 @@ export type K8sApplyItemResult = {
 
 export const k8sKeys = {
   all: ['k8s'] as const,
+  syncSources: () => ['k8s', 'sync-sources'] as const,
   clusters: (projectId?: number | string | null) => ['k8s', 'clusters', projectId ?? 'all'] as const,
   bindings: (projectId?: number | string | null) => ['k8s', 'bindings', projectId ?? 'all'] as const,
   namespaces: (clusterId: number, projectId?: number | string | null) =>
@@ -333,6 +405,35 @@ function buildParams(extra: Record<string, unknown>) {
 }
 
 export const k8sApi = {
+  async listSyncSources(): Promise<K8sGitLabSyncSource[]> {
+    const response = await http.get<K8sGitLabSyncSource[]>('/api/k8s/sync-sources/')
+    return response.data
+  },
+
+  async createSyncSource(payload: K8sGitLabSyncSourcePayload): Promise<K8sGitLabSyncSource> {
+    const response = await http.post<K8sGitLabSyncSource>('/api/k8s/sync-sources/', payload)
+    return response.data
+  },
+
+  async updateSyncSource(
+    sourceId: number,
+    payload: Partial<K8sGitLabSyncSourcePayload>,
+  ): Promise<K8sGitLabSyncSource> {
+    const response = await http.patch<K8sGitLabSyncSource>(`/api/k8s/sync-sources/${sourceId}/`, payload)
+    return response.data
+  },
+
+  async deleteSyncSource(sourceId: number): Promise<void> {
+    await http.delete(`/api/k8s/sync-sources/${sourceId}/`)
+  },
+
+  async triggerSyncSource(sourceId: number, force = false): Promise<K8sSyncTriggerResult> {
+    const response = await http.post<K8sSyncTriggerResult>(`/api/k8s/sync-sources/${sourceId}/sync/`, {
+      force,
+    })
+    return response.data
+  },
+
   async listClusters(projectId?: number | string | null): Promise<K8sCluster[]> {
     const response = await http.get<K8sCluster[]>('/api/k8s/clusters/', {
       params: buildParams({ project_id: projectId }),

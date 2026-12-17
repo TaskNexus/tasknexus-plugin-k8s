@@ -16,8 +16,9 @@ from .client import (
     run_job,
 )
 from .exceptions import K8sPluginError
+from .gitlab_sync import split_kubeconfig_by_context, sync_gitlab_source
 from .mcp_tools import build_k8s_mcp_tools
-from .models import K8sCluster, K8sProjectNamespaceBinding
+from .models import K8sCluster, K8sGitLabSyncSource, K8sProjectNamespaceBinding
 from .permissions import (
     assert_namespace_allowed,
     assert_production_confirmation,
@@ -223,3 +224,140 @@ class K8sPluginUnitTests(TestCase):
         self.assertIn("k8s_diagnose_workload", tool_names)
         self.assertIn("k8s_get_pod_logs", tool_names)
         self.assertIn("k8s_rollout_restart", tool_names)
+
+    def test_split_kubeconfig_isolates_clusters_and_users(self):
+        multi_yaml = """apiVersion: v1
+kind: Config
+current-context: internal
+clusters:
+  - name: internal
+    cluster:
+      server: https://192.168.110.212:6443
+  - name: tw-test
+    cluster:
+      server: https://175.99.26.15:6443
+contexts:
+  - name: internal
+    context:
+      cluster: internal
+      user: user-internal
+      namespace: feature-one
+  - name: tw-test
+    context:
+      cluster: tw-test
+      user: user-tw
+users:
+  - name: user-internal
+    user:
+      token: secret-internal
+  - name: user-tw
+    user:
+      token: secret-tw
+"""
+        entries = split_kubeconfig_by_context(multi_yaml)
+        self.assertEqual([item.context_name for item in entries], ["internal", "tw-test"])
+        self.assertIn("secret-internal", entries[0].kubeconfig_yaml)
+        self.assertNotIn("secret-tw", entries[0].kubeconfig_yaml)
+        self.assertEqual(entries[0].default_namespace, "feature-one")
+        self.assertTrue(entries[0].is_current_context)
+        self.assertIn("secret-tw", entries[1].kubeconfig_yaml)
+        self.assertNotIn("secret-internal", entries[1].kubeconfig_yaml)
+
+        filtered = split_kubeconfig_by_context(multi_yaml, exclude_patterns=["tw-*"])
+        self.assertEqual([item.context_name for item in filtered], ["internal"])
+
+    def test_sync_gitlab_source_upserts_preserves_manual_fields_and_disables_missing(self):
+        source = K8sGitLabSyncSource.objects.create(
+            name="GEM 发布配置",
+            slug="gem-publish",
+            gitlab_base_url="http://git.gem.io",
+            repository_path="tasknexus/tasknexus-gem-publish",
+            branch="main",
+            file_path="k8s/config",
+            auto_test_connection=False,
+            missing_context_policy=K8sGitLabSyncSource.MissingPolicies.DISABLE,
+        )
+        kubeconfig_v1 = """apiVersion: v1
+kind: Config
+current-context: internal
+clusters:
+  - name: internal
+    cluster:
+      server: https://192.168.110.212:6443
+  - name: tw-test
+    cluster:
+      server: https://175.99.26.15:6443
+contexts:
+  - name: internal
+    context:
+      cluster: internal
+      user: user-internal
+      namespace: feature-one
+  - name: tw-test
+    context:
+      cluster: tw-test
+      user: user-tw
+users:
+  - name: user-internal
+    user:
+      token: token-v1
+  - name: user-tw
+    user:
+      token: token-tw
+"""
+        with mock.patch(
+            "tasknexus_k8s.gitlab_sync.fetch_gitlab_kubeconfig",
+            return_value={"content": kubeconfig_v1, "commit_sha": "sha111", "content_sha256": "hash-v1"},
+        ):
+            first = sync_gitlab_source(source, operator=self.owner_user)
+            self.assertEqual(first["status"], "succeeded")
+            self.assertEqual(set(first["created"]), {"internal", "tw-test"})
+
+            skipped = sync_gitlab_source(source, operator=self.owner_user)
+            self.assertEqual(skipped["status"], "skipped")
+
+        internal_cluster = K8sCluster.objects.get(synced_context="internal")
+        internal_cluster.name = "内网主集群"
+        internal_cluster.environment = "dev"
+        internal_cluster.allow_ai_write = True
+        internal_cluster.save()
+        K8sProjectNamespaceBinding.objects.create(
+            project=self.project,
+            cluster=internal_cluster,
+            allowed_namespaces=["feature-one"],
+        )
+
+        kubeconfig_v2 = """apiVersion: v1
+kind: Config
+current-context: internal
+clusters:
+  - name: internal
+    cluster:
+      server: https://192.168.110.213:6443
+contexts:
+  - name: internal
+    context:
+      cluster: internal
+      user: user-internal
+users:
+  - name: user-internal
+    user:
+      token: token-v2
+"""
+        with mock.patch(
+            "tasknexus_k8s.gitlab_sync.fetch_gitlab_kubeconfig",
+            return_value={"content": kubeconfig_v2, "commit_sha": "sha222", "content_sha256": "hash-v2"},
+        ):
+            second = sync_gitlab_source(source, operator=self.owner_user)
+            self.assertEqual(second["status"], "succeeded")
+            self.assertEqual(second["updated"], ["internal"])
+            self.assertEqual(second["disabled"], ["tw-test"])
+
+        internal_cluster.refresh_from_db()
+        self.assertEqual(internal_cluster.name, "内网主集群")
+        self.assertEqual(internal_cluster.environment, "dev")
+        self.assertTrue(internal_cluster.allow_ai_write)
+        self.assertEqual(internal_cluster.api_server, "https://192.168.110.213:6443")
+        self.assertEqual(internal_cluster.project_bindings.count(), 1)
+        tw_cluster = K8sCluster.objects.get(synced_context="tw-test")
+        self.assertFalse(tw_cluster.enabled)

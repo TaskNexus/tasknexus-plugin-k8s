@@ -42,7 +42,8 @@ from .client import (
     update_configmap,
 )
 from .exceptions import K8sPluginError
-from .models import K8sAuditLog, K8sCluster, K8sProjectNamespaceBinding
+from .gitlab_sync import sync_gitlab_source
+from .models import K8sAuditLog, K8sCluster, K8sGitLabSyncSource, K8sProjectNamespaceBinding
 from .permissions import (
     assert_namespace_allowed,
     assert_production_confirmation,
@@ -55,6 +56,7 @@ from .permissions import (
 from .serializers import (
     K8sAuditLogSerializer,
     K8sClusterSerializer,
+    K8sGitLabSyncSourceSerializer,
     K8sProjectNamespaceBindingSerializer,
 )
 
@@ -885,6 +887,87 @@ class K8sYamlView(K8sAPIView):
                         after_snapshot=item["after_yaml"],
                     )
             return Response({"dry_run": dry_run, "results": results})
+        except K8sPluginError as error:
+            return _error_response(error)
+
+
+class K8sSyncSourceListCreateView(K8sAPIView):
+    def get(self, request):
+        require_k8s_permission(request.user, "k8s.manage")
+        sources = K8sGitLabSyncSource.objects.all()
+        return Response(K8sGitLabSyncSourceSerializer(sources, many=True).data)
+
+    def post(self, request):
+        require_k8s_permission(request.user, "k8s.manage")
+        serializer = K8sGitLabSyncSourceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        source = serializer.save()
+        record_audit_log(
+            cluster=None,
+            operator=request.user,
+            action="gitlab_sync.create",
+            resource_kind="K8sGitLabSyncSource",
+            resource_name=source.slug,
+            summary=f"新增 GitLab 集群同步源 {source.name}（{source.repository_path}@{source.branch}）",
+        )
+        return Response(K8sGitLabSyncSourceSerializer(source).data, status=status.HTTP_201_CREATED)
+
+
+class K8sSyncSourceDetailView(K8sAPIView):
+    def get(self, request, source_id: int):
+        require_k8s_permission(request.user, "k8s.manage")
+        source = K8sGitLabSyncSource.objects.filter(id=source_id).first()
+        if source is None:
+            return Response({"detail": "指定的 GitLab 同步源不存在。"}, status=status.HTTP_404_NOT_FOUND)
+        return Response(K8sGitLabSyncSourceSerializer(source).data)
+
+    def patch(self, request, source_id: int):
+        require_k8s_permission(request.user, "k8s.manage")
+        source = K8sGitLabSyncSource.objects.filter(id=source_id).first()
+        if source is None:
+            return Response({"detail": "指定的 GitLab 同步源不存在。"}, status=status.HTTP_404_NOT_FOUND)
+        serializer = K8sGitLabSyncSourceSerializer(source, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        source = serializer.save()
+        record_audit_log(
+            cluster=None,
+            operator=request.user,
+            action="gitlab_sync.update",
+            resource_kind="K8sGitLabSyncSource",
+            resource_name=source.slug,
+            summary=f"更新 GitLab 同步源 {source.name}",
+        )
+        return Response(K8sGitLabSyncSourceSerializer(source).data)
+
+    def delete(self, request, source_id: int):
+        require_k8s_permission(request.user, "k8s.manage")
+        source = K8sGitLabSyncSource.objects.filter(id=source_id).first()
+        if source is None:
+            return Response({"detail": "指定的 GitLab 同步源不存在。"}, status=status.HTTP_404_NOT_FOUND)
+        slug = source.slug
+        name = source.name
+        source.delete()
+        record_audit_log(
+            cluster=None,
+            operator=request.user,
+            action="gitlab_sync.delete",
+            resource_kind="K8sGitLabSyncSource",
+            resource_name=slug,
+            summary=f"移除 GitLab 同步源 {name}",
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class K8sSyncSourceTriggerView(K8sAPIView):
+    def post(self, request, source_id: int):
+        require_k8s_permission(request.user, "k8s.manage")
+        source = K8sGitLabSyncSource.objects.filter(id=source_id).first()
+        if source is None:
+            return Response({"detail": "指定的 GitLab 同步源不存在。"}, status=status.HTTP_404_NOT_FOUND)
+        force = bool(request.data.get("force", False)) if isinstance(request.data, dict) else False
+        try:
+            result = sync_gitlab_source(source, operator=request.user, force=force)
+            return Response({"source": K8sGitLabSyncSourceSerializer(source).data, "result": result})
         except K8sPluginError as error:
             return _error_response(error)
 
