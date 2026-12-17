@@ -29,7 +29,7 @@ import {
   type K8sEnvironment,
 } from '@/service/k8s-api'
 
-const ENV_TONE: Record<K8sEnvironment, 'red' | 'orange' | 'blue' | 'gray'> = {
+const ENV_TONE: Record<Exclude<K8sEnvironment, ''>, 'red' | 'orange' | 'blue' | 'gray'> = {
   prod: 'red',
   staging: 'orange',
   test: 'blue',
@@ -60,7 +60,7 @@ function createInitialForm(cluster?: K8sCluster): ClusterFormState {
     return {
       name: '',
       slug: '',
-      environment: 'dev',
+      environment: '',
       auth_type: 'kubeconfig',
       api_server: '',
       kube_context: '',
@@ -283,9 +283,11 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-text-primary">{cluster.name}</span>
-                    <Badge tone={ENV_TONE[cluster.environment]} size="small" uppercase>
-                      {cluster.environment}
-                    </Badge>
+                    {cluster.environment ? (
+                      <Badge tone={ENV_TONE[cluster.environment]} size="small" uppercase>
+                        {cluster.environment}
+                      </Badge>
+                    ) : null}
                     {cluster.is_default ? (
                       <Badge tone="blue" size="small">
                         默认集群
@@ -405,9 +407,11 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5">
                         <span className="text-text-primary">{binding.cluster_name}</span>
-                        <Badge tone={ENV_TONE[binding.cluster_environment]} size="small" uppercase>
-                          {binding.cluster_environment}
-                        </Badge>
+                        {binding.cluster_environment ? (
+                          <Badge tone={ENV_TONE[binding.cluster_environment]} size="small" uppercase>
+                            {binding.cluster_environment}
+                          </Badge>
+                        ) : null}
                       </div>
                     </td>
                     <td className="px-4 py-3">
@@ -483,11 +487,12 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
             </Field>
           </div>
 
-          <Field label="环境标签">
+          <Field label="环境标签（可选）">
             <SegmentedControl
               value={formState.environment}
               onChange={(value) => setFormState((current) => ({ ...current, environment: value }))}
               options={[
+                { value: '', label: '不设置' },
                 { value: 'dev', label: 'DEV' },
                 { value: 'test', label: 'TEST' },
                 { value: 'staging', label: 'STAGING' },
@@ -636,7 +641,9 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
               onChange={(value) => setBindingClusterId(String(value))}
               options={clusters.map((cluster) => ({
                 value: String(cluster.id),
-                label: `${cluster.name} (${cluster.environment.toUpperCase()})`,
+                label: cluster.environment
+                  ? `${cluster.name} (${cluster.environment.toUpperCase()})`
+                  : cluster.name,
               }))}
             />
           </Field>

@@ -28,7 +28,9 @@ function K8sClusterParamInput({
       placeholder={placeholder || '选择 Kubernetes 集群'}
       options={clusters.map((cluster) => ({
         value: cluster.slug,
-        label: `${cluster.name} (${cluster.environment.toUpperCase()})`,
+        label: cluster.environment
+          ? `${cluster.name} (${cluster.environment.toUpperCase()})`
+          : cluster.name,
       }))}
     />
   )

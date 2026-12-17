@@ -38,7 +38,7 @@ import {
 
 type ConsoleTab = 'workloads' | 'pods' | 'jobs' | 'network' | 'configs' | 'nodes' | 'events' | 'audit'
 
-const ENV_BADGE_TONE: Record<K8sEnvironment, 'red' | 'orange' | 'blue' | 'gray'> = {
+const ENV_BADGE_TONE: Record<Exclude<K8sEnvironment, ''>, 'red' | 'orange' | 'blue' | 'gray'> = {
   prod: 'red',
   staging: 'orange',
   test: 'blue',
@@ -368,12 +368,14 @@ export default function K8sConsolePage() {
                   }}
                   options={clusters.map((cluster) => ({
                     value: cluster.id,
-                    label: `${cluster.name} (${cluster.environment.toUpperCase()})`,
+                    label: cluster.environment
+                      ? `${cluster.name} (${cluster.environment.toUpperCase()})`
+                      : cluster.name,
                   }))}
                   placeholder="选择集群"
                 />
               </div>
-              {activeCluster ? (
+              {activeCluster && activeCluster.environment ? (
                 <Badge tone={ENV_BADGE_TONE[activeCluster.environment]} size="small" uppercase>
                   {activeCluster.environment}
                 </Badge>

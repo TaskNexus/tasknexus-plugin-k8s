@@ -3,9 +3,12 @@ from __future__ import annotations
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.settings import api_settings
 from rest_framework.views import APIView
 
 from config.pagination import StandardResultsSetPagination
+
+from .authentication import OptionalPersonalAccessTokenAuthentication
 
 from .client import (
     apply_manifest_yaml,
@@ -60,6 +63,14 @@ def _error_response(error: K8sPluginError) -> Response:
     return Response({"detail": error.message}, status=error.status_code)
 
 
+class K8sAPIView(APIView):
+    authentication_classes = [
+        OptionalPersonalAccessTokenAuthentication,
+        *api_settings.DEFAULT_AUTHENTICATION_CLASSES,
+    ]
+    permission_classes = [IsAuthenticated]
+
+
 def _get_cluster(cluster_id: int) -> K8sCluster:
     cluster = K8sCluster.objects.filter(id=cluster_id).first()
     if cluster is None:
@@ -92,7 +103,7 @@ def _resolve_namespace(request, cluster: K8sCluster, project) -> str:
     return namespace
 
 
-class K8sClusterListCreateView(APIView):
+class K8sClusterListCreateView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -125,7 +136,7 @@ class K8sClusterListCreateView(APIView):
         return Response(K8sClusterSerializer(cluster).data, status=status.HTTP_201_CREATED)
 
 
-class K8sClusterDetailView(APIView):
+class K8sClusterDetailView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -175,7 +186,7 @@ class K8sClusterDetailView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class K8sClusterParseKubeconfigView(APIView):
+class K8sClusterParseKubeconfigView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -187,7 +198,7 @@ class K8sClusterParseKubeconfigView(APIView):
             return _error_response(error)
 
 
-class K8sClusterTestView(APIView):
+class K8sClusterTestView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, cluster_id: int):
@@ -200,7 +211,7 @@ class K8sClusterTestView(APIView):
             return _error_response(error)
 
 
-class K8sBindingListCreateView(APIView):
+class K8sBindingListCreateView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -234,7 +245,7 @@ class K8sBindingListCreateView(APIView):
         return Response(K8sProjectNamespaceBindingSerializer(binding).data, status=status.HTTP_201_CREATED)
 
 
-class K8sBindingDetailView(APIView):
+class K8sBindingDetailView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request, binding_id: int):
@@ -274,7 +285,7 @@ class K8sBindingDetailView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class K8sProjectBindingsView(APIView):
+class K8sProjectBindingsView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, project_id: int):
@@ -310,7 +321,7 @@ class K8sProjectBindingsView(APIView):
             return _error_response(error)
 
 
-class K8sNamespacesView(APIView):
+class K8sNamespacesView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -325,7 +336,7 @@ class K8sNamespacesView(APIView):
             return _error_response(error)
 
 
-class K8sOverviewView(APIView):
+class K8sOverviewView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -343,7 +354,7 @@ class K8sOverviewView(APIView):
             return _error_response(error)
 
 
-class K8sNodesView(APIView):
+class K8sNodesView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -355,7 +366,7 @@ class K8sNodesView(APIView):
             return _error_response(error)
 
 
-class K8sNodeCordonView(APIView):
+class K8sNodeCordonView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, cluster_id: int, node_name: str):
@@ -377,7 +388,7 @@ class K8sNodeCordonView(APIView):
             return _error_response(error)
 
 
-class K8sWorkloadsView(APIView):
+class K8sWorkloadsView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -394,7 +405,7 @@ class K8sWorkloadsView(APIView):
             return _error_response(error)
 
 
-class K8sWorkloadDetailView(APIView):
+class K8sWorkloadDetailView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int, kind: str, name: str):
@@ -435,7 +446,7 @@ class K8sWorkloadDetailView(APIView):
             return _error_response(error)
 
 
-class K8sWorkloadScaleView(APIView):
+class K8sWorkloadScaleView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, cluster_id: int, kind: str, name: str):
@@ -467,7 +478,7 @@ class K8sWorkloadScaleView(APIView):
             return _error_response(error)
 
 
-class K8sWorkloadRestartView(APIView):
+class K8sWorkloadRestartView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, cluster_id: int, kind: str, name: str):
@@ -493,7 +504,7 @@ class K8sWorkloadRestartView(APIView):
             return _error_response(error)
 
 
-class K8sWorkloadSetImageView(APIView):
+class K8sWorkloadSetImageView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, cluster_id: int, kind: str, name: str):
@@ -529,7 +540,7 @@ class K8sWorkloadSetImageView(APIView):
             return _error_response(error)
 
 
-class K8sWorkloadRollbackView(APIView):
+class K8sWorkloadRollbackView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, cluster_id: int, kind: str, name: str):
@@ -561,7 +572,7 @@ class K8sWorkloadRollbackView(APIView):
             return _error_response(error)
 
 
-class K8sWorkloadDiagnoseView(APIView):
+class K8sWorkloadDiagnoseView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int, kind: str, name: str):
@@ -576,7 +587,7 @@ class K8sWorkloadDiagnoseView(APIView):
             return _error_response(error)
 
 
-class K8sPodsView(APIView):
+class K8sPodsView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -592,7 +603,7 @@ class K8sPodsView(APIView):
             return _error_response(error)
 
 
-class K8sPodDetailView(APIView):
+class K8sPodDetailView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def delete(self, request, cluster_id: int, pod_name: str):
@@ -620,7 +631,7 @@ class K8sPodDetailView(APIView):
             return _error_response(error)
 
 
-class K8sPodLogsView(APIView):
+class K8sPodLogsView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int, pod_name: str):
@@ -648,7 +659,7 @@ class K8sPodLogsView(APIView):
             return _error_response(error)
 
 
-class K8sJobsView(APIView):
+class K8sJobsView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -705,7 +716,7 @@ class K8sJobsView(APIView):
             return _error_response(error)
 
 
-class K8sCronJobTriggerView(APIView):
+class K8sCronJobTriggerView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, cluster_id: int, cronjob_name: str):
@@ -731,7 +742,7 @@ class K8sCronJobTriggerView(APIView):
             return _error_response(error)
 
 
-class K8sNetworkView(APIView):
+class K8sNetworkView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -752,7 +763,7 @@ class K8sNetworkView(APIView):
             return _error_response(error)
 
 
-class K8sConfigsView(APIView):
+class K8sConfigsView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -786,7 +797,7 @@ class K8sConfigsView(APIView):
             return _error_response(error)
 
 
-class K8sConfigMapUpdateView(APIView):
+class K8sConfigMapUpdateView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request, cluster_id: int, name: str):
@@ -816,7 +827,7 @@ class K8sConfigMapUpdateView(APIView):
             return _error_response(error)
 
 
-class K8sEventsView(APIView):
+class K8sEventsView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -832,7 +843,7 @@ class K8sEventsView(APIView):
             return _error_response(error)
 
 
-class K8sYamlView(APIView):
+class K8sYamlView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, cluster_id: int):
@@ -878,7 +889,7 @@ class K8sYamlView(APIView):
             return _error_response(error)
 
 
-class K8sAuditLogListView(APIView):
+class K8sAuditLogListView(K8sAPIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):

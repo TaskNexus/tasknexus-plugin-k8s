@@ -102,7 +102,7 @@ export function K8sSetImageNodePanel({
           placeholder="选择已接入集群"
           options={clusters.map((item) => ({
             value: item.slug,
-            label: `${item.name} (${item.environment.toUpperCase()})`,
+            label: item.environment ? `${item.name} (${item.environment.toUpperCase()})` : item.name,
           }))}
         />
       </Field>

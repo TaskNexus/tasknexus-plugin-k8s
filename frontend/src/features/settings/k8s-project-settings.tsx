@@ -48,9 +48,11 @@ export function K8sProjectSettingsPanel({ projectId }: PluginProjectSettingsSect
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold text-text-primary">{binding.cluster_name}</span>
-              <Badge tone={binding.cluster_environment === 'prod' ? 'red' : 'blue'} size="small" uppercase>
-                {binding.cluster_environment}
-              </Badge>
+              {binding.cluster_environment ? (
+                <Badge tone={binding.cluster_environment === 'prod' ? 'red' : 'blue'} size="small" uppercase>
+                  {binding.cluster_environment}
+                </Badge>
+              ) : null}
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-secondary">
               <span>授权命名空间：</span>

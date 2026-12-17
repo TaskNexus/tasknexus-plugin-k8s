@@ -21,7 +21,8 @@ class K8sCluster(models.Model):
     environment = models.CharField(
         max_length=16,
         choices=Environments.choices,
-        default=Environments.DEV,
+        blank=True,
+        default="",
     )
     auth_type = models.CharField(
         max_length=16,

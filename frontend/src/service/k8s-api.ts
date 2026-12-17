@@ -1,6 +1,6 @@
 import { http, listOf, tokenStorage, type Paginated } from '@tasknexus/plugin-sdk'
 
-export type K8sEnvironment = 'dev' | 'test' | 'staging' | 'prod'
+export type K8sEnvironment = '' | 'dev' | 'test' | 'staging' | 'prod'
 export type K8sAuthType = 'kubeconfig' | 'token' | 'in_cluster'
 export type K8sWorkloadKind = 'Deployment' | 'StatefulSet' | 'DaemonSet'
 
