@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { http } from '@tasknexus/plugin-sdk'
 import k8sPlugin from '@/index'
 import { k8sApi } from '@/service/k8s-api'
 
@@ -23,7 +24,12 @@ describe('k8sPlugin', () => {
     ])
   })
 
-  it('builds stream SSE log path and WebSocket exec URL', () => {
+  it('calls REST endpoints with /api/k8s/ prefix and builds stream/ws URLs', async () => {
+    const getSpy = vi.spyOn(http, 'get').mockResolvedValueOnce({ data: [] } as never)
+    await k8sApi.listClusters(7)
+    expect(getSpy).toHaveBeenCalledWith('/api/k8s/clusters/', { params: { project_id: 7 } })
+    getSpy.mockRestore()
+
     expect(k8sApi.buildLogStreamPath(3, 'api-pod-1')).toBe('/api/stream/k8s/clusters/3/pods/api-pod-1/logs/')
     const wsUrl = k8sApi.buildExecWebSocketUrl(3, 'game-prod', 'api-pod-1', 'api', 12)
     expect(wsUrl).toContain('/ws/k8s/clusters/3/pods/api-pod-1/exec/')

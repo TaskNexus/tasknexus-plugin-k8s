@@ -334,24 +334,24 @@ function buildParams(extra: Record<string, unknown>) {
 
 export const k8sApi = {
   async listClusters(projectId?: number | string | null): Promise<K8sCluster[]> {
-    const response = await http.get<K8sCluster[]>('/k8s/clusters/', {
+    const response = await http.get<K8sCluster[]>('/api/k8s/clusters/', {
       params: buildParams({ project_id: projectId }),
     })
     return response.data
   },
 
   async createCluster(payload: K8sClusterPayload): Promise<K8sCluster> {
-    const response = await http.post<K8sCluster>('/k8s/clusters/', payload)
+    const response = await http.post<K8sCluster>('/api/k8s/clusters/', payload)
     return response.data
   },
 
   async updateCluster(clusterId: number, payload: Partial<K8sClusterPayload>): Promise<K8sCluster> {
-    const response = await http.patch<K8sCluster>(`/k8s/clusters/${clusterId}/`, payload)
+    const response = await http.patch<K8sCluster>(`/api/k8s/clusters/${clusterId}/`, payload)
     return response.data
   },
 
   async deleteCluster(clusterId: number): Promise<void> {
-    await http.delete(`/k8s/clusters/${clusterId}/`)
+    await http.delete(`/api/k8s/clusters/${clusterId}/`)
   },
 
   async parseKubeconfig(kubeconfig: string): Promise<{
@@ -359,7 +359,7 @@ export const k8sApi = {
     current_context: string
     api_server: string
   }> {
-    const response = await http.post('/k8s/clusters/parse-kubeconfig/', { kubeconfig })
+    const response = await http.post('/api/k8s/clusters/parse-kubeconfig/', { kubeconfig })
     return response.data
   },
 
@@ -369,12 +369,12 @@ export const k8sApi = {
     node_count: number
     latency_ms: number
   }> {
-    const response = await http.post(`/k8s/clusters/${clusterId}/test/`)
+    const response = await http.post(`/api/k8s/clusters/${clusterId}/test/`)
     return response.data
   },
 
   async listBindings(projectId?: number | string | null): Promise<K8sProjectBinding[]> {
-    const response = await http.get<K8sProjectBinding[]>('/k8s/bindings/', {
+    const response = await http.get<K8sProjectBinding[]>('/api/k8s/bindings/', {
       params: buildParams({ project_id: projectId }),
     })
     return response.data
@@ -388,7 +388,7 @@ export const k8sApi = {
     allow_exec?: boolean
     allow_ai_write?: boolean
   }): Promise<K8sProjectBinding> {
-    const response = await http.post<K8sProjectBinding>('/k8s/bindings/', payload)
+    const response = await http.post<K8sProjectBinding>('/api/k8s/bindings/', payload)
     return response.data
   },
 
@@ -401,19 +401,19 @@ export const k8sApi = {
       allow_ai_write: boolean
     }>,
   ): Promise<K8sProjectBinding> {
-    const response = await http.patch<K8sProjectBinding>(`/k8s/bindings/${bindingId}/`, payload)
+    const response = await http.patch<K8sProjectBinding>(`/api/k8s/bindings/${bindingId}/`, payload)
     return response.data
   },
 
   async deleteBinding(bindingId: number): Promise<void> {
-    await http.delete(`/k8s/bindings/${bindingId}/`)
+    await http.delete(`/api/k8s/bindings/${bindingId}/`)
   },
 
   async listNamespaces(
     clusterId: number,
     projectId?: number | string | null,
   ): Promise<{ namespaces: string[]; default_namespace: string }> {
-    const response = await http.get(`/k8s/clusters/${clusterId}/namespaces/`, {
+    const response = await http.get(`/api/k8s/clusters/${clusterId}/namespaces/`, {
       params: buildParams({ project_id: projectId }),
     })
     return response.data
@@ -424,19 +424,19 @@ export const k8sApi = {
     namespace: string,
     projectId?: number | string | null,
   ): Promise<K8sOverview> {
-    const response = await http.get<K8sOverview>(`/k8s/clusters/${clusterId}/overview/`, {
+    const response = await http.get<K8sOverview>(`/api/k8s/clusters/${clusterId}/overview/`, {
       params: buildParams({ namespace, project_id: projectId }),
     })
     return response.data
   },
 
   async listNodes(clusterId: number): Promise<K8sNodeItem[]> {
-    const response = await http.get<{ nodes: K8sNodeItem[] }>(`/k8s/clusters/${clusterId}/nodes/`)
+    const response = await http.get<{ nodes: K8sNodeItem[] }>(`/api/k8s/clusters/${clusterId}/nodes/`)
     return response.data.nodes
   },
 
   async cordonNode(clusterId: number, nodeName: string, unschedulable: boolean): Promise<void> {
-    await http.post(`/k8s/clusters/${clusterId}/nodes/${encodeURIComponent(nodeName)}/cordon/`, {
+    await http.post(`/api/k8s/clusters/${clusterId}/nodes/${encodeURIComponent(nodeName)}/cordon/`, {
       unschedulable,
     })
   },
@@ -447,7 +447,7 @@ export const k8sApi = {
     kind: K8sWorkloadKind,
     projectId?: number | string | null,
   ): Promise<K8sWorkload[]> {
-    const response = await http.get<{ items: K8sWorkload[] }>(`/k8s/clusters/${clusterId}/workloads/`, {
+    const response = await http.get<{ items: K8sWorkload[] }>(`/api/k8s/clusters/${clusterId}/workloads/`, {
       params: buildParams({ namespace, kind, project_id: projectId }),
     })
     return response.data.items
@@ -461,7 +461,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ): Promise<K8sWorkloadDetail> {
     const response = await http.get<K8sWorkloadDetail>(
-      `/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/`,
+      `/api/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/`,
       { params: buildParams({ namespace, project_id: projectId }) },
     )
     return response.data
@@ -477,7 +477,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ) {
     const response = await http.post(
-      `/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/scale/`,
+      `/api/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/scale/`,
       { namespace, replicas, confirm_name: confirmName, project_id: projectId },
     )
     return response.data
@@ -491,7 +491,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ) {
     const response = await http.post(
-      `/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/restart/`,
+      `/api/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/restart/`,
       { namespace, project_id: projectId },
     )
     return response.data
@@ -506,7 +506,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ) {
     const response = await http.post(
-      `/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/set-image/`,
+      `/api/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/set-image/`,
       { namespace, images, project_id: projectId },
     )
     return response.data
@@ -522,7 +522,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ) {
     const response = await http.post(
-      `/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/rollback/`,
+      `/api/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/rollback/`,
       { namespace, revision, confirm_name: confirmName, project_id: projectId },
     )
     return response.data
@@ -537,7 +537,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ) {
     await http.delete(
-      `/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/`,
+      `/api/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/`,
       { params: buildParams({ namespace, confirm_name: confirmName, project_id: projectId }) },
     )
   },
@@ -550,7 +550,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ): Promise<K8sDiagnosisResult> {
     const response = await http.get<K8sDiagnosisResult>(
-      `/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/diagnose/`,
+      `/api/k8s/clusters/${clusterId}/workloads/${encodeURIComponent(kind)}/${encodeURIComponent(name)}/diagnose/`,
       { params: buildParams({ namespace, project_id: projectId }) },
     )
     return response.data
@@ -561,7 +561,7 @@ export const k8sApi = {
     namespace: string,
     projectId?: number | string | null,
   ): Promise<K8sPod[]> {
-    const response = await http.get<{ items: K8sPod[] }>(`/k8s/clusters/${clusterId}/pods/`, {
+    const response = await http.get<{ items: K8sPod[] }>(`/api/k8s/clusters/${clusterId}/pods/`, {
       params: buildParams({ namespace, project_id: projectId }),
     })
     return response.data.items
@@ -574,7 +574,7 @@ export const k8sApi = {
     confirmName?: string,
     projectId?: number | string | null,
   ) {
-    await http.delete(`/k8s/clusters/${clusterId}/pods/${encodeURIComponent(podName)}/`, {
+    await http.delete(`/api/k8s/clusters/${clusterId}/pods/${encodeURIComponent(podName)}/`, {
       params: buildParams({ namespace, confirm_name: confirmName, project_id: projectId }),
     })
   },
@@ -586,7 +586,7 @@ export const k8sApi = {
     options: { container?: string; tailLines?: number; previous?: boolean; projectId?: number | string | null },
   ): Promise<string> {
     const response = await http.get<{ logs: string }>(
-      `/k8s/clusters/${clusterId}/pods/${encodeURIComponent(podName)}/logs/`,
+      `/api/k8s/clusters/${clusterId}/pods/${encodeURIComponent(podName)}/logs/`,
       {
         params: buildParams({
           namespace,
@@ -605,7 +605,7 @@ export const k8sApi = {
     namespace: string,
     projectId?: number | string | null,
   ): Promise<{ jobs: K8sJobItem[]; cronjobs: K8sCronJobItem[] }> {
-    const response = await http.get(`/k8s/clusters/${clusterId}/jobs/`, {
+    const response = await http.get(`/api/k8s/clusters/${clusterId}/jobs/`, {
       params: buildParams({ namespace, project_id: projectId }),
     })
     return response.data
@@ -618,7 +618,7 @@ export const k8sApi = {
     projectId?: number | string | null,
   ): Promise<{ job_name: string }> {
     const response = await http.post(
-      `/k8s/clusters/${clusterId}/cronjobs/${encodeURIComponent(cronJobName)}/trigger/`,
+      `/api/k8s/clusters/${clusterId}/cronjobs/${encodeURIComponent(cronJobName)}/trigger/`,
       { namespace, project_id: projectId },
     )
     return response.data
@@ -629,7 +629,7 @@ export const k8sApi = {
     namespace: string,
     projectId?: number | string | null,
   ): Promise<{ services: K8sServiceItem[]; ingresses: K8sIngressItem[] }> {
-    const response = await http.get(`/k8s/clusters/${clusterId}/network/`, {
+    const response = await http.get(`/api/k8s/clusters/${clusterId}/network/`, {
       params: buildParams({ namespace, project_id: projectId }),
     })
     return response.data
@@ -641,7 +641,7 @@ export const k8sApi = {
     revealSecrets: boolean,
     projectId?: number | string | null,
   ): Promise<{ configmaps: K8sConfigMapItem[]; secrets: K8sSecretItem[] }> {
-    const response = await http.get(`/k8s/clusters/${clusterId}/configs/`, {
+    const response = await http.get(`/api/k8s/clusters/${clusterId}/configs/`, {
       params: buildParams({ namespace, reveal_secrets: revealSecrets, project_id: projectId }),
     })
     return response.data
@@ -652,7 +652,7 @@ export const k8sApi = {
     namespace: string,
     projectId?: number | string | null,
   ): Promise<K8sEventItem[]> {
-    const response = await http.get<{ items: K8sEventItem[] }>(`/k8s/clusters/${clusterId}/events/`, {
+    const response = await http.get<{ items: K8sEventItem[] }>(`/api/k8s/clusters/${clusterId}/events/`, {
       params: buildParams({ namespace, project_id: projectId }),
     })
     return response.data.items
@@ -665,7 +665,7 @@ export const k8sApi = {
     dryRun: boolean,
     projectId?: number | string | null,
   ): Promise<{ dry_run: boolean; results: K8sApplyItemResult[] }> {
-    const response = await http.post(`/k8s/clusters/${clusterId}/yaml/`, {
+    const response = await http.post(`/api/k8s/clusters/${clusterId}/yaml/`, {
       namespace,
       yaml: yamlContent,
       dry_run: dryRun,
@@ -679,7 +679,7 @@ export const k8sApi = {
     namespace?: string,
     projectId?: number | string | null,
   ): Promise<K8sAuditLogItem[]> {
-    const response = await http.get<Paginated<K8sAuditLogItem> | K8sAuditLogItem[]>('/k8s/audit-logs/', {
+    const response = await http.get<Paginated<K8sAuditLogItem> | K8sAuditLogItem[]>('/api/k8s/audit-logs/', {
       params: buildParams({ cluster_id: clusterId, namespace, project_id: projectId, page_size: 50 }),
     })
     return listOf(response.data)
