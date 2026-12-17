@@ -1,0 +1,8 @@
+@import '@tasknexus/vite-plugin/tokens.css';
+@import '@xterm/xterm/css/xterm.css';
+
+.k8s-xterm .xterm,
+.k8s-xterm .xterm-viewport,
+.k8s-xterm .xterm-rows {
+  font-family: var(--font-mono);
+}

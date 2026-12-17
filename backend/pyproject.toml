@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tasknexus-plugin-k8s"
+version = "0.1.0"
+description = "TaskNexus Kubernetes 集群管理、实时排障、CI/CD 工作流编排与 AI MCP 插件"
+requires-python = ">=3.11"
+dependencies = [
+    "kubernetes>=30.0.0",
+    "PyYAML>=6.0.0",
+]
