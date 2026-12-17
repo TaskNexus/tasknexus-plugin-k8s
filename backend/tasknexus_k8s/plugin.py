@@ -7,15 +7,13 @@ from plugin_system.base import (
     TaskNexusPlugin,
 )
 
-from .permissions import K8S_PERMISSIONS
-
-PLUGIN_ID = "k8s"
+from .constants import K8S_PERMISSIONS, PLUGIN_ID
 
 
 class K8sPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "Kubernetes"
-    version = "0.1.0"
+    version = "0.1.1"
     description = "企业级 Kubernetes 多集群管理、项目命名空间隔离、实时日志与 Web Exec 排障、CI/CD 工作流原子组件及 AI MCP 诊断插件。"
 
     def get_django_apps(self) -> list[str]:

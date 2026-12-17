@@ -5,18 +5,9 @@ import fnmatch
 from config.permissions import check_platform_permission, check_project_permission
 from projects.models import Project
 
+from .constants import K8S_PERMISSIONS
 from .exceptions import K8sPluginError
 from .models import K8sAuditLog, K8sCluster, K8sProjectNamespaceBinding
-
-K8S_PERMISSIONS = {
-    "k8s.view": "REPORTER",
-    "k8s.logs": "REPORTER",
-    "k8s.exec": "MAINTAINER",
-    "k8s.operate": "DEVELOPER",
-    "k8s.apply": "MAINTAINER",
-    "k8s.delete": "MAINTAINER",
-    "k8s.manage": "OWNER",
-}
 
 
 def resolve_project(project_id: int | str | None) -> Project | None:
