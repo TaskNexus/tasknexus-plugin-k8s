@@ -35,6 +35,7 @@ class K8sClientBundle:
     apps_v1: k8s_client.AppsV1Api
     batch_v1: k8s_client.BatchV1Api
     networking_v1: k8s_client.NetworkingV1Api
+    custom_objects: k8s_client.CustomObjectsApi
     version_api: k8s_client.VersionApi
     ca_tempfile: str = ""
 
@@ -144,6 +145,7 @@ def build_k8s_client(cluster: K8sCluster) -> K8sClientBundle:
         apps_v1=k8s_client.AppsV1Api(api_client),
         batch_v1=k8s_client.BatchV1Api(api_client),
         networking_v1=k8s_client.NetworkingV1Api(api_client),
+        custom_objects=k8s_client.CustomObjectsApi(api_client),
         version_api=k8s_client.VersionApi(api_client),
         ca_tempfile=ca_tempfile,
     )
@@ -1699,4 +1701,132 @@ def upsert_image_pull_secret(
     except ApiException as error:
         raise _translate_api_exception(error, f"同步镜像拉取密钥 {secret_name}") from error
     finally:
+        bundle.close()
+
+
+def list_custom_objects(
+    cluster: K8sCluster,
+    namespace: str,
+    *,
+    group: str,
+    version: str,
+    plural: str,
+    label_selector: str = "",
+    field_selector: str = "",
+) -> list[dict[str, Any]]:
+    bundle = build_k8s_client(cluster)
+    try:
+        kwargs: dict[str, Any] = {
+            "group": group,
+            "version": version,
+            "namespace": namespace,
+            "plural": plural,
+            "_request_timeout": 15,
+        }
+        if label_selector:
+            kwargs["label_selector"] = label_selector
+        if field_selector:
+            kwargs["field_selector"] = field_selector
+        response = bundle.custom_objects.list_namespaced_custom_object(**kwargs)
+        items = response.get("items") or [] if isinstance(response, dict) else []
+        return [item for item in items if isinstance(item, dict)]
+    except ApiException as error:
+        raise _translate_api_exception(error, f"获取自定义资源 {group}/{version}/{plural} 列表") from error
+    finally:
+        bundle.close()
+
+
+def get_custom_object(
+    cluster: K8sCluster,
+    namespace: str,
+    *,
+    group: str,
+    version: str,
+    plural: str,
+    name: str,
+) -> dict[str, Any]:
+    bundle = build_k8s_client(cluster)
+    try:
+        response = bundle.custom_objects.get_namespaced_custom_object(
+            group=group,
+            version=version,
+            namespace=namespace,
+            plural=plural,
+            name=name,
+            _request_timeout=15,
+        )
+        return response if isinstance(response, dict) else {}
+    except ApiException as error:
+        raise _translate_api_exception(error, f"获取自定义资源 {plural}/{name}") from error
+    finally:
+        bundle.close()
+
+
+def proxy_service_request(
+    cluster: K8sCluster,
+    namespace: str,
+    service_name: str,
+    port: int | str,
+    path: str,
+    *,
+    scheme: str = "http",
+    method: str = "GET",
+    query_params: list[tuple[str, str]] | dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    body: Any = None,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    normalized_scheme = scheme.strip().lower() or "http"
+    normalized_path = path.lstrip("/")
+    resource_path = (
+        f"/api/v1/namespaces/{namespace}/services/"
+        f"{normalized_scheme}:{service_name}:{port}/proxy/{normalized_path}"
+    )
+    query_tuples: list[tuple[str, str]] = []
+    if isinstance(query_params, dict):
+        for key, value in query_params.items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    query_tuples.append((str(key), str(item)))
+            else:
+                query_tuples.append((str(key), str(value)))
+    elif query_params:
+        query_tuples = [(str(key), str(value)) for key, value in query_params]
+
+    header_params = {"Accept": "application/json, text/plain, */*"}
+    if headers:
+        for key, value in headers.items():
+            if value is not None:
+                header_params[str(key)] = str(value)
+
+    bundle = build_k8s_client(cluster)
+    raw_response = None
+    try:
+        raw_response = bundle.api_client.call_api(
+            resource_path,
+            method.upper(),
+            query_params=query_tuples,
+            header_params=header_params,
+            body=body,
+            auth_settings=["BearerToken"],
+            response_type=None,
+            _preload_content=False,
+            _request_timeout=timeout,
+        )
+        status_code = int(getattr(raw_response, "status", 200))
+        raw_data = raw_response.data if hasattr(raw_response, "data") else raw_response.read()
+        text_body = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, (bytes, bytearray)) else str(raw_data or "")
+        response_headers = dict(raw_response.headers) if hasattr(raw_response, "headers") else {}
+        return {
+            "status": status_code,
+            "headers": response_headers,
+            "body": text_body,
+        }
+    except ApiException as error:
+        raise _translate_api_exception(error, f"代理访问服务 {namespace}/{service_name}:{port}") from error
+    finally:
+        if raw_response is not None and hasattr(raw_response, "release_conn"):
+            raw_response.release_conn()
         bundle.close()

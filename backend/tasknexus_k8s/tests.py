@@ -13,6 +13,9 @@ from .client import (
     build_derived_job_manifest,
     build_rfc1123_job_name,
     extract_kubeconfig_metadata,
+    get_custom_object,
+    list_custom_objects,
+    proxy_service_request,
     run_job,
 )
 from .exceptions import K8sPluginError
@@ -27,6 +30,7 @@ from .permissions import (
 )
 from .plugin import K8sPlugin
 from .serializers import K8sClusterSerializer
+from .services import k8s_client_service, k8s_cluster_service
 
 SAMPLE_KUBECONFIG = """apiVersion: v1
 kind: Config
@@ -361,3 +365,116 @@ users:
         self.assertEqual(internal_cluster.project_bindings.count(), 1)
         tw_cluster = K8sCluster.objects.get(synced_context="tw-test")
         self.assertFalse(tw_cluster.enabled)
+
+    def test_custom_objects_and_service_proxy_client(self):
+        cluster = K8sCluster.objects.create(name="代理测试集群", slug="proxy-cluster", environment="test")
+        fake_bundle = mock.MagicMock()
+        fake_bundle.custom_objects.list_namespaced_custom_object.return_value = {
+            "items": [{"metadata": {"name": "gs-1"}, "status": {"state": "Allocated"}}]
+        }
+        fake_bundle.custom_objects.get_namespaced_custom_object.return_value = {
+            "metadata": {"name": "gs-1"},
+            "status": {"state": "Allocated"},
+        }
+        fake_http_response = mock.MagicMock()
+        fake_http_response.status = 200
+        fake_http_response.data = b'{"status":"success","data":{"result":[]}}'
+        fake_http_response.headers = {"Content-Type": "application/json"}
+        fake_bundle.api_client.call_api.return_value = fake_http_response
+
+        with mock.patch("tasknexus_k8s.client.build_k8s_client", return_value=fake_bundle):
+            items = list_custom_objects(
+                cluster,
+                "default",
+                group="agones.dev",
+                version="v1",
+                plural="gameservers",
+                label_selector="agones.dev/role=gameserver",
+            )
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["metadata"]["name"], "gs-1")
+
+            detail = get_custom_object(
+                cluster,
+                "default",
+                group="agones.dev",
+                version="v1",
+                plural="gameservers",
+                name="gs-1",
+            )
+            self.assertEqual(detail["status"]["state"], "Allocated")
+
+            proxy_result = proxy_service_request(
+                cluster,
+                "loki",
+                "loki-gateway",
+                80,
+                "/loki/api/v1/query_range",
+                query_params={"query": '{namespace="default"}', "limit": 100},
+                headers={"X-Scope-OrgID": "foo"},
+            )
+            self.assertEqual(proxy_result["status"], 200)
+            self.assertIn('"status":"success"', proxy_result["body"])
+            call_args, call_kwargs = fake_bundle.api_client.call_api.call_args
+            self.assertEqual(
+                call_args[0],
+                "/api/v1/namespaces/loki/services/http:loki-gateway:80/proxy/loki/api/v1/query_range",
+            )
+            self.assertEqual(call_kwargs["header_params"]["X-Scope-OrgID"], "foo")
+            fake_http_response.release_conn.assert_called_once()
+
+    def test_cross_plugin_cluster_access_and_client_services(self):
+        cluster_allowed = K8sCluster.objects.create(
+            name="测试集群A",
+            slug="cluster-a",
+            environment="test",
+            default_namespace="default",
+        )
+        K8sCluster.objects.create(
+            name="未授权集群B",
+            slug="cluster-b",
+            environment="prod",
+            default_namespace="default",
+        )
+        K8sProjectNamespaceBinding.objects.create(
+            project=self.project,
+            cluster=cluster_allowed,
+            allowed_namespaces=["feature-*", "default"],
+            default_namespace="feature-one",
+        )
+
+        visible = k8s_cluster_service.list_accessible_clusters(self.developer_user, project_id=self.project.id)
+        self.assertEqual([item["slug"] for item in visible], ["cluster-a"])
+        self.assertEqual(visible[0]["default_namespace"], "feature-one")
+
+        access = k8s_cluster_service.assert_access(
+            self.developer_user,
+            cluster_allowed.id,
+            "",
+            action="k8s.logs",
+            project_id=self.project.id,
+        )
+        self.assertEqual(access["namespace"], "feature-one")
+        self.assertEqual(access["cluster"]["slug"], "cluster-a")
+
+        with self.assertRaises(K8sPluginError):
+            k8s_cluster_service.assert_access(
+                self.developer_user,
+                cluster_allowed.id,
+                "kube-system",
+                action="k8s.logs",
+                project_id=self.project.id,
+            )
+
+        with mock.patch("tasknexus_k8s.services.list_namespaces", return_value=["default", "feature-one", "kube-system"]):
+            namespaces = k8s_cluster_service.list_allowed_namespaces(
+                self.developer_user,
+                cluster_allowed.id,
+                project_id=self.project.id,
+            )
+        self.assertEqual(namespaces, ["default", "feature-one"])
+
+        with mock.patch("tasknexus_k8s.services.list_pods", return_value=[{"name": "pod-1"}]) as mocked_list_pods:
+            pods = k8s_client_service.list_pods(cluster_allowed.id, "feature-one", label_selector="app=demo")
+            self.assertEqual(pods, [{"name": "pod-1"}])
+            mocked_list_pods.assert_called_once()
