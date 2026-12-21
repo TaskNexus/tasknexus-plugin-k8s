@@ -378,8 +378,15 @@ users:
         }
         fake_http_response = mock.MagicMock()
         fake_http_response.status = 200
-        fake_http_response.data = b'{"status":"success","data":{"result":[]}}'
+        fake_http_response.read.return_value = b'{"status":"success","data":{"result":[]}}'
         fake_http_response.headers = {"Content-Type": "application/json"}
+        fake_bundle.api_client.param_serialize.return_value = (
+            "GET",
+            "https://10.16.10.2:6443/api/v1/namespaces/loki/services/http:loki-gateway:80/proxy/loki/api/v1/query_range",
+            {"X-Scope-OrgID": "foo"},
+            None,
+            [],
+        )
         fake_bundle.api_client.call_api.return_value = fake_http_response
 
         with mock.patch("tasknexus_k8s.client.build_k8s_client", return_value=fake_bundle):
@@ -415,12 +422,12 @@ users:
             )
             self.assertEqual(proxy_result["status"], 200)
             self.assertIn('"status":"success"', proxy_result["body"])
-            call_args, call_kwargs = fake_bundle.api_client.call_api.call_args
+            _, serialize_kwargs = fake_bundle.api_client.param_serialize.call_args
             self.assertEqual(
-                call_args[0],
+                serialize_kwargs["resource_path"],
                 "/api/v1/namespaces/loki/services/http:loki-gateway:80/proxy/loki/api/v1/query_range",
             )
-            self.assertEqual(call_kwargs["header_params"]["X-Scope-OrgID"], "foo")
+            self.assertEqual(serialize_kwargs["header_params"]["X-Scope-OrgID"], "foo")
             fake_http_response.release_conn.assert_called_once()
 
     def test_cross_plugin_cluster_access_and_client_services(self):

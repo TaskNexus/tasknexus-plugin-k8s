@@ -1804,19 +1804,31 @@ def proxy_service_request(
     bundle = build_k8s_client(cluster)
     raw_response = None
     try:
-        raw_response = bundle.api_client.call_api(
-            resource_path,
-            method.upper(),
-            query_params=query_tuples,
-            header_params=header_params,
-            body=body,
-            auth_settings=["BearerToken"],
-            response_type=None,
-            _preload_content=False,
-            _request_timeout=timeout,
-        )
+        if hasattr(bundle.api_client, "param_serialize"):
+            serialized = bundle.api_client.param_serialize(
+                method=method.upper(),
+                resource_path=resource_path,
+                query_params=query_tuples,
+                header_params=header_params,
+                body=body,
+                auth_settings=["BearerToken"],
+            )
+            raw_response = bundle.api_client.call_api(*serialized, _request_timeout=timeout)
+            raw_data = raw_response.read()
+        else:
+            raw_response = bundle.api_client.call_api(
+                resource_path,
+                method.upper(),
+                query_params=query_tuples,
+                header_params=header_params,
+                body=body,
+                auth_settings=["BearerToken"],
+                response_type=None,
+                _preload_content=False,
+                _request_timeout=timeout,
+            )
+            raw_data = raw_response.data if hasattr(raw_response, "data") else raw_response.read()
         status_code = int(getattr(raw_response, "status", 200))
-        raw_data = raw_response.data if hasattr(raw_response, "data") else raw_response.read()
         text_body = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, (bytes, bytearray)) else str(raw_data or "")
         response_headers = dict(raw_response.headers) if hasattr(raw_response, "headers") else {}
         return {
