@@ -162,3 +162,6 @@ async def stream_pod_logs_view(request, cluster_id: int, pod_name: str):
     response["Cache-Control"] = "no-cache"
     response["X-Accel-Buffering"] = "no"
     return response
+
+
+stream_pod_logs_view.csrf_exempt = True

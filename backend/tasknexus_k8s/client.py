@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import copy
 import difflib
 import json
@@ -862,10 +863,22 @@ def iter_pod_log_lines(
         if container:
             kwargs["container"] = container
         response = bundle.core_v1.read_namespaced_pod_log(**kwargs)
-        for raw_line in response.stream():
-            decoded = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
-            for line in decoded.splitlines():
-                yield line
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending = ""
+        for raw_chunk in response.stream():
+            if isinstance(raw_chunk, (bytes, bytearray)):
+                text = decoder.decode(raw_chunk, final=False)
+            else:
+                text = str(raw_chunk)
+            if not text:
+                continue
+            pending += text
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                yield line.rstrip("\r")
+        tail = pending + decoder.decode(b"", final=True)
+        if tail:
+            yield tail.rstrip("\r")
     except ApiException as error:
         raise _translate_api_exception(error, f"订阅 Pod {pod_name} 实时日志") from error
     finally:
