@@ -27,6 +27,9 @@ from .models import K8sCluster
 WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet")
 SENSITIVE_METADATA_FIELDS = ("managedFields", "resourceVersion", "uid", "generation", "selfLink")
 RFC1123_NON_ALNUM_PATTERN = re.compile(r"[^a-z0-9-]+")
+PROTECTED_NAMESPACES = frozenset({"default", "kube-system", "kube-public", "kube-node-lease"})
+CPU_QUANTITY_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)(n|u|m|k|M|G|T)?$")
+MEMORY_QUANTITY_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)(Ki|Mi|Gi|Ti|Pi|Ei|K|M|G|T|P|E|k|m)?$")
 
 
 @dataclass
@@ -404,10 +407,12 @@ def list_nodes(cluster: K8sCluster) -> list[dict[str, Any]]:
                     "internal_ip": internal_ip,
                     "kubelet_version": str(node.status.node_info.kubelet_version or ""),
                     "os_image": str(node.status.node_info.os_image or ""),
+                    "architecture": str(getattr(node.status.node_info, "architecture", "") or ""),
                     "cpu_capacity": str(capacity.get("cpu") or ""),
                     "memory_capacity": str(capacity.get("memory") or ""),
                     "cpu_allocatable": str(allocatable.get("cpu") or ""),
                     "memory_allocatable": str(allocatable.get("memory") or ""),
+                    "pods_allocatable": str(allocatable.get("pods") or ""),
                     "created_at": _format_timestamp(node.metadata.creation_timestamp),
                 }
             )
@@ -1854,4 +1859,368 @@ def proxy_service_request(
     finally:
         if raw_response is not None and hasattr(raw_response, "release_conn"):
             raw_response.release_conn()
+        bundle.close()
+
+
+def parse_cpu_millicores(quantity: Any) -> int:
+    raw = str(quantity or "").strip()
+    if not raw:
+        return 0
+    matched = CPU_QUANTITY_PATTERN.match(raw)
+    if not matched:
+        return 0
+    value = float(matched.group(1))
+    unit = matched.group(2) or ""
+    if unit == "n":
+        return int(round(value / 1_000_000))
+    if unit == "u":
+        return int(round(value / 1_000))
+    if unit == "m":
+        return int(round(value))
+    if unit == "k":
+        return int(round(value * 1_000_000))
+    if unit == "M":
+        return int(round(value * 1_000_000_000))
+    if unit == "G":
+        return int(round(value * 1_000_000_000_000))
+    return int(round(value * 1000))
+
+
+def parse_memory_mib(quantity: Any) -> int:
+    raw = str(quantity or "").strip()
+    if not raw:
+        return 0
+    matched = MEMORY_QUANTITY_PATTERN.match(raw)
+    if not matched:
+        return 0
+    value = float(matched.group(1))
+    unit = matched.group(2) or ""
+    binary_multipliers = {
+        "Ki": 1 / 1024,
+        "Mi": 1,
+        "Gi": 1024,
+        "Ti": 1024 * 1024,
+        "Pi": 1024 * 1024 * 1024,
+        "Ei": 1024 * 1024 * 1024 * 1024,
+    }
+    decimal_multipliers = {
+        "k": 1000 / (1024 * 1024),
+        "K": 1000 / (1024 * 1024),
+        "M": 1_000_000 / (1024 * 1024),
+        "G": 1_000_000_000 / (1024 * 1024),
+        "T": 1_000_000_000_000 / (1024 * 1024),
+        "P": 1_000_000_000_000_000 / (1024 * 1024),
+        "E": 1_000_000_000_000_000_000 / (1024 * 1024),
+        "m": 1 / (1000 * 1024 * 1024),
+    }
+    if unit in binary_multipliers:
+        return int(round(value * binary_multipliers[unit]))
+    if unit in decimal_multipliers:
+        return int(round(value * decimal_multipliers[unit]))
+    return int(round(value / (1024 * 1024)))
+
+
+def ensure_namespace(
+    cluster: K8sCluster,
+    namespace: str,
+    *,
+    labels: dict[str, str] | None = None,
+    annotations: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    target = namespace.strip()
+    if not target:
+        raise K8sPluginError("命名空间名称不能为空。", 400)
+    metadata: dict[str, Any] = {"name": target}
+    if labels:
+        metadata["labels"] = {str(key): str(val) for key, val in labels.items()}
+    if annotations:
+        metadata["annotations"] = {str(key): str(val) for key, val in annotations.items()}
+    body = {"apiVersion": "v1", "kind": "Namespace", "metadata": metadata}
+    bundle = build_k8s_client(cluster)
+    try:
+        exists = True
+        try:
+            bundle.core_v1.read_namespace(name=target, _request_timeout=15)
+        except ApiException as error:
+            if error.status == 404:
+                exists = False
+            else:
+                raise
+        if exists:
+            if labels or annotations:
+                bundle.core_v1.patch_namespace(name=target, body={"metadata": metadata}, _request_timeout=15)
+            operation = "update"
+        else:
+            bundle.core_v1.create_namespace(body=body, _request_timeout=15)
+            operation = "create"
+        return {"namespace": target, "operation": operation}
+    except ApiException as error:
+        raise _translate_api_exception(error, f"创建或更新命名空间 {target}") from error
+    finally:
+        bundle.close()
+
+
+def delete_namespace(cluster: K8sCluster, namespace: str) -> dict[str, Any]:
+    target = namespace.strip()
+    if not target:
+        raise K8sPluginError("命名空间名称不能为空。", 400)
+    if target in PROTECTED_NAMESPACES:
+        raise K8sPluginError(f"禁止删除受保护的系统命名空间：{target}", 400)
+    bundle = build_k8s_client(cluster)
+    try:
+        try:
+            bundle.core_v1.delete_namespace(name=target, _request_timeout=15)
+            deleted = True
+        except ApiException as error:
+            if error.status == 404:
+                deleted = False
+            else:
+                raise
+        return {"namespace": target, "deleted": deleted}
+    except ApiException as error:
+        raise _translate_api_exception(error, f"删除命名空间 {target}") from error
+    finally:
+        bundle.close()
+
+
+def apply_custom_object(
+    cluster: K8sCluster,
+    namespace: str,
+    *,
+    group: str,
+    version: str,
+    plural: str,
+    name: str,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    bundle = build_k8s_client(cluster)
+    try:
+        exists = True
+        try:
+            bundle.custom_objects.get_namespaced_custom_object(
+                group=group,
+                version=version,
+                namespace=namespace,
+                plural=plural,
+                name=name,
+                _request_timeout=15,
+            )
+        except ApiException as error:
+            if error.status == 404:
+                exists = False
+            else:
+                raise
+        if exists:
+            result = bundle.custom_objects.patch_namespaced_custom_object(
+                group=group,
+                version=version,
+                namespace=namespace,
+                plural=plural,
+                name=name,
+                body=body,
+                _request_timeout=15,
+            )
+            operation = "update"
+        else:
+            result = bundle.custom_objects.create_namespaced_custom_object(
+                group=group,
+                version=version,
+                namespace=namespace,
+                plural=plural,
+                body=body,
+                _request_timeout=15,
+            )
+            operation = "create"
+        return {
+            "group": group,
+            "version": version,
+            "plural": plural,
+            "namespace": namespace,
+            "name": name,
+            "operation": operation,
+            "object": result if isinstance(result, dict) else {},
+        }
+    except ApiException as error:
+        raise _translate_api_exception(error, f"应用自定义资源 {plural}/{name}") from error
+    finally:
+        bundle.close()
+
+
+def delete_custom_object(
+    cluster: K8sCluster,
+    namespace: str,
+    *,
+    group: str,
+    version: str,
+    plural: str,
+    name: str,
+) -> dict[str, Any]:
+    bundle = build_k8s_client(cluster)
+    try:
+        try:
+            bundle.custom_objects.delete_namespaced_custom_object(
+                group=group,
+                version=version,
+                namespace=namespace,
+                plural=plural,
+                name=name,
+                _request_timeout=15,
+            )
+            deleted = True
+        except ApiException as error:
+            if error.status == 404:
+                deleted = False
+            else:
+                raise
+        return {
+            "group": group,
+            "version": version,
+            "plural": plural,
+            "namespace": namespace,
+            "name": name,
+            "deleted": deleted,
+        }
+    except ApiException as error:
+        raise _translate_api_exception(error, f"删除自定义资源 {plural}/{name}") from error
+    finally:
+        bundle.close()
+
+
+def has_crd(cluster: K8sCluster, group: str, version: str, plural: str) -> bool:
+    bundle = build_k8s_client(cluster)
+    try:
+        bundle.custom_objects.list_cluster_custom_object(
+            group=group,
+            version=version,
+            plural=plural,
+            limit=1,
+            _request_timeout=10,
+        )
+        return True
+    except ApiException as error:
+        if error.status in (404, 405):
+            return False
+        raise _translate_api_exception(error, f"检测自定义资源 {group}/{version}/{plural}") from error
+    finally:
+        bundle.close()
+
+
+def get_cluster_capacity_metrics(cluster: K8sCluster) -> dict[str, Any]:
+    bundle = build_k8s_client(cluster)
+    try:
+        nodes_response = bundle.core_v1.list_node(_request_timeout=15)
+        pods_response = bundle.core_v1.list_pod_for_all_namespaces(_request_timeout=20)
+        metrics_by_node: dict[str, dict[str, int]] = {}
+        metrics_available = False
+        try:
+            metrics_response = bundle.custom_objects.list_cluster_custom_object(
+                group="metrics.k8s.io",
+                version="v1beta1",
+                plural="nodes",
+                _request_timeout=10,
+            )
+            for item in (metrics_response.get("items") or []) if isinstance(metrics_response, dict) else []:
+                if not isinstance(item, dict):
+                    continue
+                node_name = str((item.get("metadata") or {}).get("name") or "")
+                usage = item.get("usage") or {}
+                if node_name:
+                    metrics_by_node[node_name] = {
+                        "cpu_millicores": parse_cpu_millicores(usage.get("cpu")),
+                        "memory_mib": parse_memory_mib(usage.get("memory")),
+                    }
+            metrics_available = bool(metrics_by_node)
+        except ApiException:
+            metrics_available = False
+
+        nodes_summary: list[dict[str, Any]] = []
+        total_cpu_millicores = 0
+        total_memory_mib = 0
+        total_pods_allocatable = 0
+        actual_cpu_millicores = 0
+        actual_memory_mib = 0
+        ready_schedulable_nodes = 0
+        architectures: set[str] = set()
+
+        for node in nodes_response.items or []:
+            ready = any(
+                condition.type == "Ready" and condition.status == "True"
+                for condition in (node.status.conditions or [])
+            )
+            schedulable = ready and not bool(node.spec.unschedulable)
+            allocatable = dict(node.status.allocatable or {})
+            node_cpu_m = parse_cpu_millicores(allocatable.get("cpu"))
+            node_mem_mib = parse_memory_mib(allocatable.get("memory"))
+            node_pods = int(str(allocatable.get("pods") or "0") or 0)
+            arch = str(getattr(node.status.node_info, "architecture", "") or "")
+            if arch:
+                architectures.add(arch)
+            node_usage = metrics_by_node.get(node.metadata.name, {})
+            if schedulable:
+                ready_schedulable_nodes += 1
+                total_cpu_millicores += node_cpu_m
+                total_memory_mib += node_mem_mib
+                total_pods_allocatable += node_pods
+                actual_cpu_millicores += node_usage.get("cpu_millicores", 0)
+                actual_memory_mib += node_usage.get("memory_mib", 0)
+            nodes_summary.append(
+                {
+                    "name": node.metadata.name,
+                    "ready": ready,
+                    "schedulable": schedulable,
+                    "architecture": arch,
+                    "cpu_allocatable_millicores": node_cpu_m,
+                    "memory_allocatable_mib": node_mem_mib,
+                    "pods_allocatable": node_pods,
+                    "cpu_usage_millicores": node_usage.get("cpu_millicores"),
+                    "memory_usage_mib": node_usage.get("memory_mib"),
+                }
+            )
+
+        requested_by_namespace: dict[str, dict[str, int]] = {}
+        total_requested_cpu_m = 0
+        total_requested_mem_mib = 0
+        total_active_pods = 0
+
+        for pod in pods_response.items or []:
+            phase = str(getattr(pod.status, "phase", "") or "")
+            if phase in ("Succeeded", "Failed"):
+                continue
+            namespace = str(pod.metadata.namespace or "default")
+            pod_cpu_m = 0
+            pod_mem_mib = 0
+            for container in pod.spec.containers or []:
+                requests = (container.resources.requests if container.resources else None) or {}
+                pod_cpu_m += parse_cpu_millicores(requests.get("cpu"))
+                pod_mem_mib += parse_memory_mib(requests.get("memory"))
+            bucket = requested_by_namespace.setdefault(
+                namespace,
+                {"cpu_millicores": 0, "memory_mib": 0, "pods": 0},
+            )
+            bucket["cpu_millicores"] += pod_cpu_m
+            bucket["memory_mib"] += pod_mem_mib
+            bucket["pods"] += 1
+            total_requested_cpu_m += pod_cpu_m
+            total_requested_mem_mib += pod_mem_mib
+            total_active_pods += 1
+
+        return {
+            "node_count": len(nodes_summary),
+            "ready_schedulable_nodes": ready_schedulable_nodes,
+            "architectures": sorted(architectures),
+            "metrics_available": metrics_available,
+            "total_cpu_millicores": total_cpu_millicores,
+            "total_memory_mib": total_memory_mib,
+            "total_pods_allocatable": total_pods_allocatable,
+            "requested_cpu_millicores": total_requested_cpu_m,
+            "requested_memory_mib": total_requested_mem_mib,
+            "active_pods": total_active_pods,
+            "actual_cpu_millicores": actual_cpu_millicores if metrics_available else None,
+            "actual_memory_mib": actual_memory_mib if metrics_available else None,
+            "requested_by_namespace": requested_by_namespace,
+            "nodes": nodes_summary,
+        }
+    except ApiException as error:
+        raise _translate_api_exception(error, "采集集群容量与资源占用指标") from error
+    finally:
         bundle.close()

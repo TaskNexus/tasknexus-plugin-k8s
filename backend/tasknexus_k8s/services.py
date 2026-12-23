@@ -3,15 +3,29 @@ from __future__ import annotations
 from typing import Any, Iterator
 
 from .client import (
+    apply_custom_object,
+    apply_manifest_yaml,
+    delete_custom_object,
+    delete_namespace,
+    delete_resource,
+    ensure_namespace,
     find_workloads_using_image,
+    get_cluster_capacity_metrics,
+    get_cluster_overview,
     get_custom_object,
     get_pod_logs,
+    has_crd,
     iter_pod_log_lines,
     list_custom_objects,
+    list_ingresses,
     list_namespaces,
+    list_nodes,
     list_pods,
+    list_services,
     list_workloads,
     proxy_service_request,
+    restart_workload,
+    scale_workload,
     set_workload_images,
     upsert_image_pull_secret,
 )
@@ -271,6 +285,117 @@ class K8sClientService:
             body=body,
             timeout=timeout,
         )
+
+    def ensure_namespace(
+        self,
+        cluster_ref: int | str,
+        namespace: str,
+        *,
+        labels: dict[str, str] | None = None,
+        annotations: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return ensure_namespace(cluster, namespace, labels=labels, annotations=annotations)
+
+    def delete_namespace(self, cluster_ref: int | str, namespace: str) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return delete_namespace(cluster, namespace)
+
+    def apply_manifest_yaml(
+        self,
+        cluster_ref: int | str,
+        default_namespace: str,
+        manifest_yaml: str,
+        *,
+        dry_run: bool = False,
+    ) -> list[dict[str, Any]]:
+        cluster = _resolve_cluster(cluster_ref)
+        return apply_manifest_yaml(cluster, default_namespace, manifest_yaml, dry_run=dry_run)
+
+    def delete_resource(self, cluster_ref: int | str, namespace: str, kind: str, name: str) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return delete_resource(cluster, namespace, kind, name)
+
+    def scale_workload(
+        self,
+        cluster_ref: int | str,
+        namespace: str,
+        kind: str,
+        name: str,
+        replicas: int,
+    ) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return scale_workload(cluster, namespace, kind, name, replicas)
+
+    def restart_workload(self, cluster_ref: int | str, namespace: str, kind: str, name: str) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return restart_workload(cluster, namespace, kind, name)
+
+    def list_nodes(self, cluster_ref: int | str) -> list[dict[str, Any]]:
+        cluster = _resolve_cluster(cluster_ref)
+        return list_nodes(cluster)
+
+    def get_cluster_overview(self, cluster_ref: int | str, namespace: str) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return get_cluster_overview(cluster, namespace)
+
+    def get_cluster_capacity_metrics(self, cluster_ref: int | str) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return get_cluster_capacity_metrics(cluster)
+
+    def list_services(self, cluster_ref: int | str, namespace: str) -> list[dict[str, Any]]:
+        cluster = _resolve_cluster(cluster_ref)
+        return list_services(cluster, namespace)
+
+    def list_ingresses(self, cluster_ref: int | str, namespace: str) -> list[dict[str, Any]]:
+        cluster = _resolve_cluster(cluster_ref)
+        return list_ingresses(cluster, namespace)
+
+    def apply_custom_object(
+        self,
+        cluster_ref: int | str,
+        namespace: str,
+        *,
+        group: str,
+        version: str,
+        plural: str,
+        name: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return apply_custom_object(
+            cluster,
+            namespace,
+            group=group,
+            version=version,
+            plural=plural,
+            name=name,
+            body=body,
+        )
+
+    def delete_custom_object(
+        self,
+        cluster_ref: int | str,
+        namespace: str,
+        *,
+        group: str,
+        version: str,
+        plural: str,
+        name: str,
+    ) -> dict[str, Any]:
+        cluster = _resolve_cluster(cluster_ref)
+        return delete_custom_object(
+            cluster,
+            namespace,
+            group=group,
+            version=version,
+            plural=plural,
+            name=name,
+        )
+
+    def has_crd(self, cluster_ref: int | str, group: str, version: str, plural: str) -> bool:
+        cluster = _resolve_cluster(cluster_ref)
+        return has_crd(cluster, group, version, plural)
 
 
 k8s_cluster_service = K8sClusterService()

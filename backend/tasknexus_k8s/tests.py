@@ -10,11 +10,19 @@ from projects.models import Project, ProjectMember
 from users.models import User
 
 from .client import (
+    apply_custom_object,
     build_derived_job_manifest,
     build_rfc1123_job_name,
+    delete_custom_object,
+    delete_namespace,
+    ensure_namespace,
     extract_kubeconfig_metadata,
+    get_cluster_capacity_metrics,
     get_custom_object,
+    has_crd,
     list_custom_objects,
+    parse_cpu_millicores,
+    parse_memory_mib,
     proxy_service_request,
     run_job,
 )
@@ -485,3 +493,110 @@ users:
             pods = k8s_client_service.list_pods(cluster_allowed.id, "feature-one", label_selector="app=demo")
             self.assertEqual(pods, [{"name": "pod-1"}])
             mocked_list_pods.assert_called_once()
+
+    def test_quantity_parsers(self):
+        self.assertEqual(parse_cpu_millicores("2"), 2000)
+        self.assertEqual(parse_cpu_millicores("500m"), 500)
+        self.assertEqual(parse_cpu_millicores("250000000n"), 250)
+        self.assertEqual(parse_memory_mib("2Gi"), 2048)
+        self.assertEqual(parse_memory_mib("512Mi"), 512)
+        self.assertEqual(parse_memory_mib("1048576Ki"), 1024)
+
+    def test_namespace_lifecycle_and_protected_rejection(self):
+        from kubernetes.client.exceptions import ApiException
+
+        cluster = K8sCluster.objects.create(name="测试集群NS", slug="cluster-ns", environment="dev")
+        fake_bundle = SimpleNamespace(
+            core_v1=mock.Mock(),
+            close=mock.Mock(),
+        )
+        fake_bundle.core_v1.read_namespace.side_effect = ApiException(status=404, reason="Not Found")
+        with mock.patch("tasknexus_k8s.client.build_k8s_client", return_value=fake_bundle):
+            created = ensure_namespace(cluster, "biz-demo", labels={"managed": "yes"})
+        self.assertEqual(created, {"namespace": "biz-demo", "operation": "create"})
+        fake_bundle.core_v1.create_namespace.assert_called_once()
+
+        with self.assertRaises(K8sPluginError) as context:
+            delete_namespace(cluster, "kube-system")
+        self.assertEqual(context.exception.status_code, 400)
+
+        fake_bundle_delete = SimpleNamespace(core_v1=mock.Mock(), close=mock.Mock())
+        with mock.patch("tasknexus_k8s.client.build_k8s_client", return_value=fake_bundle_delete):
+            deleted = delete_namespace(cluster, "biz-demo")
+        self.assertEqual(deleted, {"namespace": "biz-demo", "deleted": True})
+        fake_bundle_delete.core_v1.delete_namespace.assert_called_once()
+
+    def test_custom_object_apply_delete_and_capacity_metrics(self):
+        from kubernetes.client.exceptions import ApiException
+
+        cluster = K8sCluster.objects.create(name="容量集群", slug="cluster-cap", environment="dev")
+        fake_bundle = SimpleNamespace(
+            core_v1=mock.Mock(),
+            custom_objects=mock.Mock(),
+            close=mock.Mock(),
+        )
+        fake_bundle.custom_objects.get_namespaced_custom_object.side_effect = ApiException(status=404, reason="Not Found")
+        fake_bundle.custom_objects.create_namespaced_custom_object.return_value = {"metadata": {"name": "fleet-a"}}
+        with mock.patch("tasknexus_k8s.client.build_k8s_client", return_value=fake_bundle):
+            applied = apply_custom_object(
+                cluster,
+                "biz-demo",
+                group="agones.dev",
+                version="v1",
+                plural="fleets",
+                name="fleet-a",
+                body={"apiVersion": "agones.dev/v1", "kind": "Fleet"},
+            )
+            self.assertEqual(applied["operation"], "create")
+            removed = delete_custom_object(
+                cluster,
+                "biz-demo",
+                group="agones.dev",
+                version="v1",
+                plural="fleets",
+                name="fleet-a",
+            )
+            self.assertTrue(removed["deleted"])
+            fake_bundle.custom_objects.list_cluster_custom_object.side_effect = ApiException(status=404, reason="Not Found")
+            self.assertFalse(has_crd(cluster, "agones.dev", "v1", "fleets"))
+
+        fake_node = SimpleNamespace(
+            metadata=SimpleNamespace(name="node-1"),
+            spec=SimpleNamespace(unschedulable=False),
+            status=SimpleNamespace(
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                allocatable={"cpu": "24", "memory": "32Gi", "pods": "110"},
+                node_info=SimpleNamespace(architecture="amd64"),
+            ),
+        )
+        fake_pod = SimpleNamespace(
+            metadata=SimpleNamespace(namespace="feature-one"),
+            status=SimpleNamespace(phase="Running"),
+            spec=SimpleNamespace(
+                containers=[
+                    SimpleNamespace(
+                        resources=SimpleNamespace(requests={"cpu": "500m", "memory": "1Gi"})
+                    )
+                ]
+            ),
+        )
+        cap_bundle = SimpleNamespace(
+            core_v1=mock.Mock(),
+            custom_objects=mock.Mock(),
+            close=mock.Mock(),
+        )
+        cap_bundle.core_v1.list_node.return_value = SimpleNamespace(items=[fake_node])
+        cap_bundle.core_v1.list_pod_for_all_namespaces.return_value = SimpleNamespace(items=[fake_pod])
+        cap_bundle.custom_objects.list_cluster_custom_object.return_value = {
+            "items": [{"metadata": {"name": "node-1"}, "usage": {"cpu": "2000m", "memory": "4Gi"}}]
+        }
+        with mock.patch("tasknexus_k8s.client.build_k8s_client", return_value=cap_bundle):
+            metrics = get_cluster_capacity_metrics(cluster)
+        self.assertEqual(metrics["ready_schedulable_nodes"], 1)
+        self.assertEqual(metrics["total_cpu_millicores"], 24000)
+        self.assertEqual(metrics["total_memory_mib"], 32768)
+        self.assertEqual(metrics["requested_cpu_millicores"], 500)
+        self.assertEqual(metrics["requested_memory_mib"], 1024)
+        self.assertEqual(metrics["actual_cpu_millicores"], 2000)
+        self.assertEqual(metrics["actual_memory_mib"], 4096)
+        self.assertEqual(metrics["requested_by_namespace"]["feature-one"]["pods"], 1)
