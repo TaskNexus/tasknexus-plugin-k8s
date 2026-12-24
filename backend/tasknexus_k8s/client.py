@@ -39,6 +39,7 @@ class K8sClientBundle:
     apps_v1: k8s_client.AppsV1Api
     batch_v1: k8s_client.BatchV1Api
     networking_v1: k8s_client.NetworkingV1Api
+    rbac_v1: k8s_client.RbacAuthorizationV1Api
     custom_objects: k8s_client.CustomObjectsApi
     version_api: k8s_client.VersionApi
     ca_tempfile: str = ""
@@ -149,6 +150,7 @@ def build_k8s_client(cluster: K8sCluster) -> K8sClientBundle:
         apps_v1=k8s_client.AppsV1Api(api_client),
         batch_v1=k8s_client.BatchV1Api(api_client),
         networking_v1=k8s_client.NetworkingV1Api(api_client),
+        rbac_v1=k8s_client.RbacAuthorizationV1Api(api_client),
         custom_objects=k8s_client.CustomObjectsApi(api_client),
         version_api=k8s_client.VersionApi(api_client),
         ca_tempfile=ca_tempfile,
@@ -1379,12 +1381,18 @@ def _dispatch_resource_read(bundle: K8sClientBundle, namespace: str, kind: str, 
         return bundle.core_v1.read_namespaced_config_map(name=name, namespace=namespace, _request_timeout=15)
     if kind == "Secret":
         return bundle.core_v1.read_namespaced_secret(name=name, namespace=namespace, _request_timeout=15)
+    if kind == "ServiceAccount":
+        return bundle.core_v1.read_namespaced_service_account(name=name, namespace=namespace, _request_timeout=15)
     if kind == "Job":
         return bundle.batch_v1.read_namespaced_job(name=name, namespace=namespace, _request_timeout=15)
     if kind == "CronJob":
         return bundle.batch_v1.read_namespaced_cron_job(name=name, namespace=namespace, _request_timeout=15)
     if kind == "Ingress":
         return bundle.networking_v1.read_namespaced_ingress(name=name, namespace=namespace, _request_timeout=15)
+    if kind == "Role":
+        return bundle.rbac_v1.read_namespaced_role(name=name, namespace=namespace, _request_timeout=15)
+    if kind == "RoleBinding":
+        return bundle.rbac_v1.read_namespaced_role_binding(name=name, namespace=namespace, _request_timeout=15)
     raise K8sPluginError(f"暂不支持读取该资源类型：{kind}", 400)
 
 
@@ -1466,6 +1474,12 @@ def _apply_single_document(
                 if exists
                 else bundle.core_v1.create_namespaced_secret(namespace=namespace, body=document, dry_run=dry_run_param)
             )
+        elif kind == "ServiceAccount":
+            result_obj = (
+                bundle.core_v1.patch_namespaced_service_account(name=name, namespace=namespace, body=document, dry_run=dry_run_param)
+                if exists
+                else bundle.core_v1.create_namespaced_service_account(namespace=namespace, body=document, dry_run=dry_run_param)
+            )
         elif kind == "Job":
             result_obj = (
                 bundle.batch_v1.patch_namespaced_job(name=name, namespace=namespace, body=document, dry_run=dry_run_param)
@@ -1483,6 +1497,18 @@ def _apply_single_document(
                 bundle.networking_v1.patch_namespaced_ingress(name=name, namespace=namespace, body=document, dry_run=dry_run_param)
                 if exists
                 else bundle.networking_v1.create_namespaced_ingress(namespace=namespace, body=document, dry_run=dry_run_param)
+            )
+        elif kind == "Role":
+            result_obj = (
+                bundle.rbac_v1.patch_namespaced_role(name=name, namespace=namespace, body=document, dry_run=dry_run_param)
+                if exists
+                else bundle.rbac_v1.create_namespaced_role(namespace=namespace, body=document, dry_run=dry_run_param)
+            )
+        elif kind == "RoleBinding":
+            result_obj = (
+                bundle.rbac_v1.patch_namespaced_role_binding(name=name, namespace=namespace, body=document, dry_run=dry_run_param)
+                if exists
+                else bundle.rbac_v1.create_namespaced_role_binding(namespace=namespace, body=document, dry_run=dry_run_param)
             )
         else:
             raise K8sPluginError(f"暂不支持通过在线 Apply 操作的资源类型：{kind}", 400)
