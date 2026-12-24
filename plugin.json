@@ -1,7 +1,7 @@
 {
   "id": "k8s",
   "name": "Kubernetes",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "企业级 Kubernetes 多集群管理、项目命名空间隔离、工作负载与实时排障（SSE 日志 / Web Exec 终端）、CI/CD 工作流原生组件与 AI MCP 运维诊断插件。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-k8s",

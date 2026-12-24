@@ -717,7 +717,7 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                 }
               />
             ) : (
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 2xl:grid-cols-3">
                 {filteredClusters.map((cluster) => {
                   const testError = clusterTestErrors[cluster.id]
                   const statusTone = resolveClusterStatusTone(cluster, testError)
