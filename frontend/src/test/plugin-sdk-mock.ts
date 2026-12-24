@@ -76,7 +76,14 @@ export function useProjects() {
   return { data: [] as Array<{ id: number; name: string }>, isLoading: false }
 }
 
-export async function streamSse() {}
+export const streamSse = vi.fn(
+  async (
+    _path?: string,
+    _body?: unknown,
+    _onEvent?: (event: { event: string; data: string }) => void,
+    _signal?: AbortSignal,
+  ) => {},
+)
 
 export function compileStagesToCells(_stages: unknown[], cells: unknown[]) {
   return cells
