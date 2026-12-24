@@ -3,14 +3,24 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import i18next from 'i18next'
 import { I18nextProvider, initReactI18next } from 'react-i18next'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { confirm, http } from '@tasknexus/plugin-sdk'
+import { K8sConsoleLayout } from '@/features/console/k8s-console-layout'
+import { useK8sDockStore } from '@/features/console/k8s-dock-store'
+import K8sConsolePage from '@/features/console/pages/k8s-console-page'
 import { K8sClustersSettingsPanel } from '@/features/settings/k8s-clusters-settings'
 import { K8sProjectSettingsPanel } from '@/features/settings/k8s-project-settings'
+import { K8sSetImageNodePanel } from '@/features/workflow/k8s-node-panels'
 import k8sPlugin from '@/index'
 import { k8sLocale, k8sSettingsLocale } from '@/locales'
-import { k8sApi, type K8sCluster, type K8sGitLabSyncSource, type K8sProjectBinding } from '@/service/k8s-api'
+import {
+  k8sApi,
+  type K8sCluster,
+  type K8sGitLabSyncSource,
+  type K8sProjectBinding,
+  type K8sWorkload,
+} from '@/service/k8s-api'
 
 function createTestI18n() {
   const instance = i18next.createInstance()
@@ -32,7 +42,7 @@ function createTestI18n() {
   return instance
 }
 
-function renderWithProviders(element: React.ReactElement) {
+function renderWithProviders(element: React.ReactElement, initialEntries?: string[]) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -41,7 +51,7 @@ function renderWithProviders(element: React.ReactElement) {
   return render(
     <I18nextProvider i18n={createTestI18n()}>
       <QueryClientProvider client={queryClient}>
-        <MemoryRouter>{element}</MemoryRouter>
+        <MemoryRouter initialEntries={initialEntries}>{element}</MemoryRouter>
       </QueryClientProvider>
     </I18nextProvider>,
   )
@@ -160,6 +170,7 @@ describe('k8sPlugin', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     vi.mocked(confirm).mockResolvedValue(true)
+    useK8sDockStore.getState().reset()
   })
 
   it('declares routes, navigation, settings, permissions, workflow designer, and param controls', () => {
@@ -241,5 +252,233 @@ describe('k8sPlugin', () => {
     expect(screen.getByText('支持 Web Exec')).toBeInTheDocument()
     expect(screen.getByText('禁止 AI 写操作')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '打开控制台' })).toBeInTheDocument()
+  })
+
+  it('edits project namespace binding inline via updateBinding', async () => {
+    vi.spyOn(k8sApi, 'listClusters').mockResolvedValue(sampleClusters)
+    vi.spyOn(k8sApi, 'listSyncSources').mockResolvedValue(sampleSyncSources)
+    vi.spyOn(k8sApi, 'listBindings').mockResolvedValue(sampleBindings)
+    const updateBindingSpy = vi
+      .spyOn(k8sApi, 'updateBinding')
+      .mockResolvedValue({ ...sampleBindings[0], allowed_namespaces: ['game-prod', 'staging-*'] })
+
+    renderWithProviders(<K8sClustersSettingsPanel onDirtyChange={() => {}} />)
+
+    await screen.findByText('杭州生产集群')
+    fireEvent.click(screen.getByRole('tab', { name: /项目命名空间授权/ }))
+    await screen.findByText('核心游戏服')
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    expect(screen.getByText(/编辑项目授权/)).toBeInTheDocument()
+
+    const namespacesTextarea = screen.getByDisplayValue('game-prod, qa-*')
+    fireEvent.change(namespacesTextarea, { target: { value: 'game-prod, staging-*' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存变更' }))
+
+    await waitFor(() =>
+      expect(updateBindingSpy).toHaveBeenCalledWith(
+        21,
+        expect.objectContaining({
+          allowed_namespaces: ['game-prod', 'staging-*'],
+          default_namespace: 'game-prod',
+        }),
+      ),
+    )
+  })
+
+  it('renders Lens console with hotbar, resource tree, object inspector, ConfigMap editor, and bottom dock', async () => {
+    const sampleWorkload: K8sWorkload = {
+      kind: 'Deployment',
+      name: 'match-gateway',
+      namespace: 'game-prod',
+      desired_replicas: 3,
+      ready_replicas: 2,
+      updated_replicas: 3,
+      available_replicas: 2,
+      health: 'degraded',
+      strategy: 'RollingUpdate',
+      revision: '31',
+      containers: [{ name: 'gateway', image: 'registry.gem.io/game/match:v1.9.8' }],
+      images: ['registry.gem.io/game/match:v1.9.8'],
+      selector: { app: 'match-gateway' },
+      labels: { app: 'match-gateway' },
+      annotations: {},
+      created_at: '2026-12-21T00:00:00Z',
+    }
+    vi.spyOn(k8sApi, 'listClusters').mockResolvedValue(sampleClusters)
+    vi.spyOn(k8sApi, 'listNamespaces').mockResolvedValue({
+      namespaces: ['game-prod', 'default'],
+      default_namespace: 'game-prod',
+    })
+    vi.spyOn(k8sApi, 'getOverview').mockResolvedValue({
+      namespace: 'game-prod',
+      deployment_total: 1,
+      deployment_healthy: 0,
+      statefulset_total: 0,
+      daemonset_total: 0,
+      pod_total: 3,
+      pod_ready: 2,
+      abnormal_pods: [],
+      warning_event_count: 1,
+      recent_warnings: [],
+      recent_change_count: 4,
+    })
+    vi.spyOn(k8sApi, 'listNodes').mockResolvedValue([])
+    vi.spyOn(k8sApi, 'listEvents').mockResolvedValue([])
+    vi.spyOn(k8sApi, 'listWorkloads').mockResolvedValue([sampleWorkload])
+    vi.spyOn(k8sApi, 'getWorkloadDetail').mockResolvedValue({
+      workload: sampleWorkload,
+      pods: [
+        {
+          name: 'match-gateway-7d89f4c-x9k2p',
+          namespace: 'game-prod',
+          phase: 'Running',
+          status: 'CrashLoopBackOff',
+          healthy: false,
+          ready: '0/1',
+          ready_count: 0,
+          total_count: 1,
+          restarts: 14,
+          node_name: 'node-hz-03',
+          pod_ip: '10.244.2.81',
+          created_at: '2026-12-21T00:00:00Z',
+          labels: { app: 'match-gateway' },
+          containers: [
+            {
+              name: 'gateway',
+              image: 'registry.gem.io/game/match:v1.9.8',
+              ready: false,
+              restart_count: 14,
+              state: 'waiting',
+              reason: 'CrashLoopBackOff',
+              exit_code: 137,
+              cpu_request: '500m',
+              memory_request: '512Mi',
+              cpu_limit: '1000m',
+              memory_limit: '1Gi',
+            },
+          ],
+          init_containers: [],
+          last_termination: {
+            container: 'gateway',
+            reason: 'OOMKilled',
+            exit_code: 137,
+            finished_at: '2026-12-24T00:00:00Z',
+          },
+        },
+      ],
+      events: [],
+      revisions: [],
+      yaml: 'kind: Deployment\nmetadata:\n  name: match-gateway\n',
+    })
+    vi.spyOn(k8sApi, 'listConfigs').mockResolvedValue({
+      configmaps: [
+        {
+          name: 'game-runtime-cfg',
+          namespace: 'game-prod',
+          keys: ['LOG_LEVEL'],
+          data: { LOG_LEVEL: 'info' },
+          created_at: '2026-12-20T00:00:00Z',
+        },
+      ],
+      secrets: [],
+    })
+    const updateConfigMapSpy = vi.spyOn(k8sApi, 'updateConfigMap').mockResolvedValue({
+      name: 'game-runtime-cfg',
+      namespace: 'game-prod',
+      keys: ['LOG_LEVEL'],
+      data: { LOG_LEVEL: 'debug' },
+      created_at: '2026-12-20T00:00:00Z',
+    })
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/k8s" element={<K8sConsoleLayout />}>
+          <Route index element={<K8sConsolePage />} />
+        </Route>
+      </Routes>,
+      ['/k8s?clusterId=1&namespace=game-prod'],
+    )
+
+    await screen.findByText('Cluster Overview')
+
+    fireEvent.click(screen.getAllByRole('button', { name: /Deployments/ })[0])
+    await screen.findByText('match-gateway')
+
+    fireEvent.click(screen.getByText('match-gateway'))
+    await screen.findByText('Deployment: match-gateway')
+    await screen.findByText('match-gateway-7d89f4c-x9k2p')
+
+    fireEvent.click(screen.getByRole('button', { name: '日志' }))
+    await screen.findByText('Logs: match-gateway-7d89f4c-x9k2p')
+
+    fireEvent.click(screen.getAllByRole('button', { name: /ConfigMaps/ })[0])
+    await screen.findByText('game-runtime-cfg')
+    fireEvent.click(screen.getByText('game-runtime-cfg'))
+    await screen.findByText('ConfigMap: game-runtime-cfg')
+
+    const valueInput = screen.getByDisplayValue('info')
+    fireEvent.change(valueInput, { target: { value: 'debug' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存变更' }))
+
+    await waitFor(() =>
+      expect(updateConfigMapSpy).toHaveBeenCalledWith(
+        1,
+        'game-prod',
+        'game-runtime-cfg',
+        { LOG_LEVEL: 'debug' },
+        null,
+      ),
+    )
+  })
+
+  it('renders grouped workflow node panel with live online workload preview', async () => {
+    vi.spyOn(k8sApi, 'listClusters').mockResolvedValue(sampleClusters)
+    vi.spyOn(k8sApi, 'listNamespaces').mockResolvedValue({
+      namespaces: ['game-prod'],
+      default_namespace: 'game-prod',
+    })
+    vi.spyOn(k8sApi, 'listWorkloads').mockResolvedValue([
+      {
+        kind: 'Deployment',
+        name: 'game-lobby-api',
+        namespace: 'game-prod',
+        desired_replicas: 6,
+        ready_replicas: 6,
+        updated_replicas: 6,
+        available_replicas: 6,
+        health: 'healthy',
+        strategy: 'RollingUpdate',
+        revision: '42',
+        containers: [{ name: 'lobby', image: 'registry.gem.io/game/lobby:v3.14.2' }],
+        images: ['registry.gem.io/game/lobby:v3.14.2'],
+        selector: {},
+        labels: {},
+        annotations: {},
+        created_at: '2026-12-20T00:00:00Z',
+      },
+    ])
+
+    renderWithProviders(
+      <K8sSetImageNodePanel
+        projectId={7}
+        cells={[]}
+        nodeId="n1"
+        inputs={{
+          cluster: 'prod-hz',
+          namespace: 'game-prod',
+          workload_kind: 'Deployment',
+          workload_name: 'game-lobby-api',
+          container: 'lobby',
+          image: 'registry.gem.io/game/lobby:v3.15.0',
+        }}
+        readOnly={false}
+        onInputChange={() => {}}
+      />,
+    )
+
+    await screen.findByText('线上实时状态预览')
+    expect(screen.getByText('6/6 Ready')).toBeInTheDocument()
+    expect(screen.getByText(/registry\.gem\.io\/game\/lobby:v3\.14\.2/)).toBeInTheDocument()
   })
 })

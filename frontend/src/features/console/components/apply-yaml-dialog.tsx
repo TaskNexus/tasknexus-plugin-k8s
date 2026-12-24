@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Badge, Button, CodeEditor, Dialog, errorMessage, toast } from '@tasknexus/plugin-sdk'
 import { k8sApi, type K8sApplyItemResult } from '@/service/k8s-api'
 
@@ -36,6 +36,13 @@ export function ApplyYamlDialog({
   const [loadingApply, setLoadingApply] = useState(false)
   const [previewResults, setPreviewResults] = useState<K8sApplyItemResult[]>([])
 
+  useEffect(() => {
+    if (open) {
+      setYamlContent(initialYaml || DEFAULT_MANIFEST_TEMPLATE)
+      setPreviewResults([])
+    }
+  }, [open, initialYaml])
+
   const handleDryRun = async () => {
     setLoadingDryRun(true)
     try {
@@ -70,16 +77,16 @@ export function ApplyYamlDialog({
       onOpenChange={onOpenChange}
       title={title}
       description={`默认命名空间：${namespace}。建议先执行 Server-Side Dry-Run 预检变更 Diff 后再提交应用。`}
-      width={720}
+      width={860}
       footer={
         <div className="flex items-center justify-end gap-2">
           <Button variant="secondary" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button variant="secondary" loading={loadingDryRun} onClick={handleDryRun}>
+          <Button variant="secondary" loading={loadingDryRun} onClick={() => void handleDryRun()}>
             Dry-Run 预检 Diff
           </Button>
-          <Button loading={loadingApply} onClick={handleApply}>
+          <Button variant="primary" loading={loadingApply} onClick={() => void handleApply()}>
             确认应用
           </Button>
         </div>
@@ -96,21 +103,21 @@ export function ApplyYamlDialog({
 
         {previewResults.length > 0 ? (
           <div className="flex flex-col gap-3">
-            <div className="text-xs font-medium text-text-secondary">Dry-Run 变更预览</div>
+            <div className="text-text-secondary system-xs-medium">Dry-Run 变更预览</div>
             {previewResults.map((item) => (
               <div
                 key={`${item.kind}-${item.namespace}-${item.name}`}
                 className="overflow-hidden rounded-lg border border-divider-regular bg-background-default"
               >
-                <div className="flex items-center justify-between border-b border-divider-regular bg-background-section px-3 py-2 text-xs">
-                  <span className="font-medium text-text-primary">
+                <div className="flex items-center justify-between border-b border-divider-regular bg-background-section px-3 py-2 system-xs-medium">
+                  <span className="text-text-primary">
                     {item.kind} / {item.name}（{item.namespace}）
                   </span>
                   <Badge tone={item.operation === 'create' ? 'green' : 'blue'} size="small">
                     {item.operation === 'create' ? '新建' : '更新'}
                   </Badge>
                 </div>
-                <pre className="max-h-56 overflow-auto p-3 font-mono text-xs leading-5">
+                <pre className="max-h-56 overflow-auto p-3 code-xs-regular">
                   {item.diff ? (
                     item.diff.split('\n').map((line, index) => (
                       <div

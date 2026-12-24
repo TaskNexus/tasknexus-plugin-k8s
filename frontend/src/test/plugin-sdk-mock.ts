@@ -5,6 +5,12 @@ export function definePlugin<T>(plugin: T): T {
   return plugin
 }
 
+export function cn(...inputs: Array<string | false | null | undefined>): string {
+  return inputs.filter(Boolean).join(' ')
+}
+
+export const copyToClipboard = vi.fn(async (_text: string) => {})
+
 export const http = {
   get: async () => ({ data: {} }),
   post: async () => ({ data: {} }),
@@ -127,8 +133,111 @@ export function Card({ children, className }: { children?: ReactNode; className?
   return createElement('div', { className }, children)
 }
 
-export function Panel({ children, className }: { children?: ReactNode; className?: string }) {
-  return createElement('div', { className }, children)
+export function Panel({
+  children,
+  className,
+  onClick,
+}: {
+  children?: ReactNode
+  className?: string
+  onClick?: () => void
+}) {
+  return createElement('div', { className, onClick }, children)
+}
+
+export function IconButton({
+  label,
+  onClick,
+  disabled,
+}: {
+  icon?: string
+  label: string
+  onClick?: () => void
+  disabled?: boolean
+}) {
+  return createElement(
+    'button',
+    {
+      type: 'button',
+      'aria-label': label,
+      disabled,
+      onClick,
+    },
+    label,
+  )
+}
+
+export function Tooltip({ children }: { content?: ReactNode; side?: string; children: ReactNode }) {
+  return createElement('span', null, children)
+}
+
+export function DropdownMenu({
+  trigger,
+  items,
+}: {
+  trigger: ReactNode
+  items: Array<{ type?: string; label?: ReactNode; onSelect?: () => void }>
+}) {
+  return createElement(
+    'div',
+    null,
+    trigger,
+    items.map((item, index) =>
+      item.onSelect
+        ? createElement('button', { key: index, type: 'button', onClick: item.onSelect }, item.label)
+        : null,
+    ),
+  )
+}
+
+export function DataTable<Row>({
+  columns,
+  rows,
+  rowKey,
+  loading,
+  emptyText = '暂无数据',
+  onRowClick,
+}: {
+  columns: Array<{ key: string; title: ReactNode; render: (row: Row, index: number) => ReactNode }>
+  rows: Row[]
+  rowKey: (row: Row) => string | number
+  loading?: boolean
+  emptyText?: ReactNode
+  onRowClick?: (row: Row) => void
+}) {
+  if (loading && rows.length === 0) {
+    return createElement('div', null, 'loading')
+  }
+  if (rows.length === 0) {
+    return createElement('div', null, emptyText)
+  }
+  return createElement(
+    'table',
+    null,
+    createElement(
+      'thead',
+      null,
+      createElement(
+        'tr',
+        null,
+        columns.map((column) => createElement('th', { key: column.key }, column.title)),
+      ),
+    ),
+    createElement(
+      'tbody',
+      null,
+      rows.map((row, index) =>
+        createElement(
+          'tr',
+          {
+            key: String(rowKey(row)),
+            onClick: onRowClick ? () => onRowClick(row) : undefined,
+          },
+          columns.map((column) => createElement('td', { key: column.key }, column.render(row, index))),
+        ),
+      ),
+    ),
+  )
 }
 
 export function PageHeader({ title, children }: { title: string; children?: ReactNode }) {

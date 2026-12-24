@@ -1,10 +1,11 @@
-import { useMemo } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   Badge,
   CodeEditor,
   Field,
   Input,
+  Panel,
   Select,
   Switch,
   TemplateInput,
@@ -16,6 +17,7 @@ import {
   type WorkflowStageItem,
   type WorkflowStageLayoutMeta,
 } from '@tasknexus/plugin-sdk'
+import { EnvironmentBadge } from '@/features/console/components/k8s-primitives'
 import { k8sApi, k8sKeys, type K8sWorkloadKind } from '@/service/k8s-api'
 
 function asText(value: unknown, fallback = ''): string {
@@ -32,6 +34,26 @@ function asBool(value: unknown, fallback = false): boolean {
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase())
 }
 
+function PanelGroup({
+  title,
+  badge,
+  children,
+}: {
+  title: string
+  badge?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <Panel className="flex flex-col gap-3 p-3">
+      <div className="flex items-center justify-between gap-2 border-b border-divider-subtle pb-1.5">
+        <span className="text-text-tertiary system-2xs-semibold-uppercase">{title}</span>
+        {badge}
+      </div>
+      {children}
+    </Panel>
+  )
+}
+
 function useClusterAndNamespaceOptions(
   projectId: number | string | null | undefined,
   clusterSlug: string,
@@ -43,7 +65,9 @@ function useClusterAndNamespaceOptions(
     queryFn: () => k8sApi.listClusters(projectId),
   })
   const clusters = clustersQuery.data ?? []
-  const selectedCluster = clusters.find((item) => item.slug === clusterSlug || String(item.id) === clusterSlug)
+  const selectedCluster = clusters.find(
+    (item) => item.slug === clusterSlug || String(item.id) === clusterSlug,
+  )
 
   const namespacesQuery = useQuery({
     queryKey: k8sKeys.namespaces(selectedCluster?.id ?? 0, projectId),
@@ -79,7 +103,7 @@ export function K8sSetImageNodePanel({
   const container = asText(inputs.container)
   const image = asText(inputs.image)
 
-  const { clusters, namespaces, workloads } = useClusterAndNamespaceOptions(
+  const { clusters, selectedCluster, namespaces, workloads } = useClusterAndNamespaceOptions(
     projectId,
     cluster,
     namespace,
@@ -94,50 +118,55 @@ export function K8sSetImageNodePanel({
 
   return (
     <div className="flex flex-col gap-3">
-      <Field label="目标集群" required>
-        <Select
-          value={cluster}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('cluster', String(value))}
-          placeholder="选择已接入集群"
-          options={clusters.map((item) => ({
-            value: item.slug,
-            label: item.environment ? `${item.name} (${item.environment.toUpperCase()})` : item.name,
-          }))}
-        />
-      </Field>
-
-      <Field label="命名空间（支持 ${var} 模板）" required>
-        {namespaces.length > 0 && !namespace.includes('${') ? (
+      <PanelGroup
+        title="1. 目标工作负载"
+        badge={selectedCluster ? <EnvironmentBadge environment={selectedCluster.environment} /> : null}
+      >
+        <Field label="目标集群" required>
           <Select
-            value={namespace}
+            value={cluster}
             disabled={readOnly}
-            onChange={(value) => onInputChange('namespace', String(value))}
-            options={namespaces.map((item) => ({ value: item, label: item }))}
-          />
-        ) : (
-          <TemplateInput
-            value={namespace}
-            disabled={readOnly}
-            onChange={(value) => onInputChange('namespace', value)}
-            placeholder="例如：perfsight 或 ${k8s_namespace}"
-          />
-        )}
-      </Field>
-
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="工作负载类型">
-          <Select
-            value={workloadKind}
-            disabled={readOnly}
-            onChange={(value) => onInputChange('workload_kind', String(value))}
-            options={[
-              { value: 'Deployment', label: 'Deployment' },
-              { value: 'StatefulSet', label: 'StatefulSet' },
-              { value: 'DaemonSet', label: 'DaemonSet' },
-            ]}
+            onChange={(value) => onInputChange('cluster', String(value))}
+            placeholder="选择已接入集群"
+            options={clusters.map((item) => ({
+              value: item.slug,
+              label: item.environment ? `${item.name} (${item.environment.toUpperCase()})` : item.name,
+            }))}
           />
         </Field>
+
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="命名空间" required>
+            {namespaces.length > 0 && !namespace.includes('${') ? (
+              <Select
+                value={namespace}
+                disabled={readOnly}
+                onChange={(value) => onInputChange('namespace', String(value))}
+                options={namespaces.map((item) => ({ value: item, label: item }))}
+              />
+            ) : (
+              <TemplateInput
+                value={namespace}
+                disabled={readOnly}
+                onChange={(value) => onInputChange('namespace', value)}
+                placeholder="例如：game-prod 或 ${k8s_namespace}"
+              />
+            )}
+          </Field>
+          <Field label="工作负载类型">
+            <Select
+              value={workloadKind}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('workload_kind', String(value))}
+              options={[
+                { value: 'Deployment', label: 'Deployment' },
+                { value: 'StatefulSet', label: 'StatefulSet' },
+                { value: 'DaemonSet', label: 'DaemonSet' },
+              ]}
+            />
+          </Field>
+        </div>
+
         <Field label="工作负载名称" required>
           {workloads.length > 0 && !workloadName.includes('${') ? (
             <Select
@@ -154,44 +183,58 @@ export function K8sSetImageNodePanel({
               value={workloadName}
               disabled={readOnly}
               onChange={(value) => onInputChange('workload_name', value)}
-              placeholder="例如：perfsight-api"
+              placeholder="例如：game-lobby-api"
             />
           )}
         </Field>
-      </div>
 
-      <Field
-        label="容器名称"
-        required
-        hint={matchedContainer ? `当前在线镜像：${matchedContainer.image}` : undefined}
-      >
-        {matchedWorkload && matchedWorkload.containers.length > 0 ? (
-          <Select
-            value={container}
+        {matchedWorkload ? (
+          <div className="flex flex-col gap-1 rounded-lg bg-state-accent-active px-2.5 py-2 system-xs-regular">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-text-accent system-xs-semibold">线上实时状态预览</span>
+              <Badge tone={matchedWorkload.health === 'healthy' ? 'green' : 'red'} size="small">
+                {matchedWorkload.ready_replicas}/{matchedWorkload.desired_replicas} Ready
+              </Badge>
+            </div>
+            {matchedContainer ? (
+              <div className="truncate text-text-secondary">
+                容器 {matchedContainer.name} 当前镜像：{matchedContainer.image}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </PanelGroup>
+
+      <PanelGroup title="2. 容器与目标镜像">
+        <Field label="容器名称" required>
+          {matchedWorkload && matchedWorkload.containers.length > 0 ? (
+            <Select
+              value={container}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('container', String(value))}
+              options={matchedWorkload.containers.map((item) => ({ value: item.name, label: item.name }))}
+            />
+          ) : (
+            <Input
+              value={container}
+              disabled={readOnly}
+              onChange={(event) => onInputChange('container', event.target.value)}
+              placeholder="例如：api"
+            />
+          )}
+        </Field>
+
+        <Field label="目标镜像地址" required>
+          <TemplateInput
+            value={image}
             disabled={readOnly}
-            onChange={(value) => onInputChange('container', String(value))}
-            options={matchedWorkload.containers.map((item) => ({ value: item.name, label: item.name }))}
+            onChange={(value) => onInputChange('image', value)}
+            placeholder="例如：registry.cn-hangzhou.aliyuncs.com/ns/app:${image_tag}"
           />
-        ) : (
-          <Input
-            value={container}
-            disabled={readOnly}
-            onChange={(event) => onInputChange('container', event.target.value)}
-            placeholder="例如：api"
-          />
-        )}
-      </Field>
+        </Field>
+      </PanelGroup>
 
-      <Field label="目标镜像地址" required>
-        <TemplateInput
-          value={image}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('image', value)}
-          placeholder="例如：registry.cn-hangzhou.aliyuncs.com/ns/app:${image_tag}"
-        />
-      </Field>
-
-      <div className="flex flex-col gap-2 rounded-lg border border-divider-regular bg-background-section p-3">
+      <PanelGroup title="3. 发布等待与自动回滚策略">
         <Switch
           size="sm"
           checked={asBool(inputs.wait_ready, true)}
@@ -215,7 +258,7 @@ export function K8sSetImageNodePanel({
             onChange={(event) => onInputChange('wait_timeout', Number(event.target.value) || 300)}
           />
         </Field>
-      </div>
+      </PanelGroup>
     </div>
   )
 }
@@ -230,62 +273,86 @@ export function K8sRolloutNodePanel({
   const namespace = asText(inputs.namespace, 'default')
   const workloadKind = (asText(inputs.workload_kind, 'Deployment') as K8sWorkloadKind) || 'Deployment'
   const action = asText(inputs.action, 'restart')
-  const { clusters } = useClusterAndNamespaceOptions(projectId, cluster, namespace, workloadKind)
+  const { clusters, selectedCluster } = useClusterAndNamespaceOptions(
+    projectId,
+    cluster,
+    namespace,
+    workloadKind,
+  )
 
   return (
     <div className="flex flex-col gap-3">
-      <Field label="目标集群" required>
-        <Select
-          value={cluster}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('cluster', String(value))}
-          options={clusters.map((item) => ({ value: item.slug, label: item.name }))}
-        />
-      </Field>
-      <Field label="命名空间" required>
-        <TemplateInput value={namespace} disabled={readOnly} onChange={(value) => onInputChange('namespace', value)} />
-      </Field>
-      <Field label="工作负载名称" required>
-        <TemplateInput
-          value={asText(inputs.workload_name)}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('workload_name', value)}
-        />
-      </Field>
-      <Field label="发布动作">
-        <Select
-          value={action}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('action', String(value))}
-          options={[
-            { value: 'restart', label: '滚动重启 (restart)' },
-            { value: 'undo', label: '回滚历史版本 (undo)' },
-            { value: 'scale', label: '调整副本数 (scale)' },
-          ]}
-        />
-      </Field>
-      {action === 'scale' ? (
-        <Field label="目标副本数">
-          <Input
-            type="number"
-            min={0}
-            value={asText(inputs.replicas, '1')}
+      <PanelGroup
+        title="1. 目标资源"
+        badge={selectedCluster ? <EnvironmentBadge environment={selectedCluster.environment} /> : null}
+      >
+        <Field label="目标集群" required>
+          <Select
+            value={cluster}
             disabled={readOnly}
-            onChange={(event) => onInputChange('replicas', Number(event.target.value) || 0)}
+            onChange={(value) => onInputChange('cluster', String(value))}
+            options={clusters.map((item) => ({
+              value: item.slug,
+              label: item.environment ? `${item.name} (${item.environment.toUpperCase()})` : item.name,
+            }))}
           />
         </Field>
-      ) : null}
-      {action === 'undo' ? (
-        <Field label="指定 Revision（留空回滚至上一版本）">
-          <Input
-            type="number"
-            min={1}
-            value={asText(inputs.revision)}
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="命名空间" required>
+            <TemplateInput
+              value={namespace}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('namespace', value)}
+            />
+          </Field>
+          <Field label="工作负载名称" required>
+            <TemplateInput
+              value={asText(inputs.workload_name)}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('workload_name', value)}
+            />
+          </Field>
+        </div>
+      </PanelGroup>
+
+      <PanelGroup title="2. 发布控制动作">
+        <Field label="发布动作">
+          <Select
+            value={action}
             disabled={readOnly}
-            onChange={(event) => onInputChange('revision', event.target.value ? Number(event.target.value) : '')}
+            onChange={(value) => onInputChange('action', String(value))}
+            options={[
+              { value: 'restart', label: '滚动重启 (restart)' },
+              { value: 'undo', label: '回滚历史版本 (undo)' },
+              { value: 'scale', label: '调整副本数 (scale)' },
+            ]}
           />
         </Field>
-      ) : null}
+        {action === 'scale' ? (
+          <Field label="目标副本数">
+            <Input
+              type="number"
+              min={0}
+              value={asText(inputs.replicas, '1')}
+              disabled={readOnly}
+              onChange={(event) => onInputChange('replicas', Number(event.target.value) || 0)}
+            />
+          </Field>
+        ) : null}
+        {action === 'undo' ? (
+          <Field label="指定 Revision（留空回滚至上一版本）">
+            <Input
+              type="number"
+              min={1}
+              value={asText(inputs.revision)}
+              disabled={readOnly}
+              onChange={(event) =>
+                onInputChange('revision', event.target.value ? Number(event.target.value) : '')
+              }
+            />
+          </Field>
+        ) : null}
+      </PanelGroup>
     </div>
   )
 }
@@ -298,92 +365,115 @@ export function K8sRunJobNodePanel({
 }: PluginNodeConfigPanelProps) {
   const cluster = asText(inputs.cluster)
   const namespace = asText(inputs.namespace, 'default')
-  const { clusters } = useClusterAndNamespaceOptions(projectId, cluster, namespace, 'Deployment')
+  const { clusters, selectedCluster } = useClusterAndNamespaceOptions(
+    projectId,
+    cluster,
+    namespace,
+    'Deployment',
+  )
 
   return (
     <div className="flex flex-col gap-3">
-      <Field label="目标集群" required>
-        <Select
-          value={cluster}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('cluster', String(value))}
-          options={clusters.map((item) => ({ value: item.slug, label: item.name }))}
-        />
-      </Field>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="命名空间" required>
-          <TemplateInput value={namespace} disabled={readOnly} onChange={(value) => onInputChange('namespace', value)} />
-        </Field>
-        <Field label="执行模式">
+      <PanelGroup
+        title="1. 目标集群与执行模式"
+        badge={selectedCluster ? <EnvironmentBadge environment={selectedCluster.environment} /> : null}
+      >
+        <Field label="目标集群" required>
           <Select
-            value={asText(inputs.run_mode, 'auto')}
+            value={cluster}
             disabled={readOnly}
-            onChange={(value) => onInputChange('run_mode', String(value))}
-            options={[
-              { value: 'auto', label: 'auto（指纹一致跳过）' },
-              { value: 'force', label: 'force（强制执行）' },
-              { value: 'skip', label: 'skip（跳过）' },
-            ]}
+            onChange={(value) => onInputChange('cluster', String(value))}
+            options={clusters.map((item) => ({
+              value: item.slug,
+              label: item.environment ? `${item.name} (${item.environment.toUpperCase()})` : item.name,
+            }))}
           />
         </Field>
-      </div>
-      <Field label="Job 名称前缀">
-        <Input
-          value={asText(inputs.job_name, 'tasknexus-job')}
-          disabled={readOnly}
-          onChange={(event) => onInputChange('job_name', event.target.value)}
-        />
-      </Field>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="源 Deployment（派生模板）">
-          <TemplateInput
-            value={asText(inputs.source_deployment)}
-            disabled={readOnly}
-            onChange={(value) => onInputChange('source_deployment', value)}
-            placeholder="deployment/perfsight-api"
-          />
-        </Field>
-        <Field label="源容器名称">
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="命名空间" required>
+            <TemplateInput
+              value={namespace}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('namespace', value)}
+            />
+          </Field>
+          <Field label="执行模式">
+            <Select
+              value={asText(inputs.run_mode, 'auto')}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('run_mode', String(value))}
+              options={[
+                { value: 'auto', label: 'auto（指纹一致跳过）' },
+                { value: 'force', label: 'force（强制执行）' },
+                { value: 'skip', label: 'skip（跳过）' },
+              ]}
+            />
+          </Field>
+        </div>
+        <Field label="Job 名称前缀">
           <Input
-            value={asText(inputs.source_container)}
+            value={asText(inputs.job_name, 'tasknexus-job')}
             disabled={readOnly}
-            onChange={(event) => onInputChange('source_container', event.target.value)}
-            placeholder="api"
+            onChange={(event) => onInputChange('job_name', event.target.value)}
           />
         </Field>
-      </div>
-      <Field label="覆盖镜像">
-        <TemplateInput
-          value={asText(inputs.image)}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('image', value)}
-        />
-      </Field>
-      <Field label="容器启动参数（args）">
-        <TemplateInput
-          value={asText(inputs.args)}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('args', value)}
-          placeholder="-role=migrate -migrations=/app/migrations"
-        />
-      </Field>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="状态指纹哈希（watch_hash）">
+      </PanelGroup>
+
+      <PanelGroup title="2. 派生模板与运行参数">
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="源 Deployment（派生模板）">
+            <TemplateInput
+              value={asText(inputs.source_deployment)}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('source_deployment', value)}
+              placeholder="deployment/perfsight-api"
+            />
+          </Field>
+          <Field label="源容器名称">
+            <Input
+              value={asText(inputs.source_container)}
+              disabled={readOnly}
+              onChange={(event) => onInputChange('source_container', event.target.value)}
+              placeholder="api"
+            />
+          </Field>
+        </div>
+        <Field label="覆盖镜像">
           <TemplateInput
-            value={asText(inputs.watch_hash)}
+            value={asText(inputs.image)}
             disabled={readOnly}
-            onChange={(value) => onInputChange('watch_hash', value)}
+            onChange={(value) => onInputChange('image', value)}
           />
         </Field>
-        <Field label="状态 Annotation 键">
-          <Input
-            value={asText(inputs.state_annotation)}
+        <Field label="容器启动参数（args）">
+          <TemplateInput
+            value={asText(inputs.args)}
             disabled={readOnly}
-            onChange={(event) => onInputChange('state_annotation', event.target.value)}
-            placeholder="tasknexus.io/migrations-sha256"
+            onChange={(value) => onInputChange('args', value)}
+            placeholder="-role=migrate -migrations=/app/migrations"
           />
         </Field>
-      </div>
+      </PanelGroup>
+
+      <PanelGroup title="3. 幂等指纹校验">
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="状态指纹哈希（watch_hash）">
+            <TemplateInput
+              value={asText(inputs.watch_hash)}
+              disabled={readOnly}
+              onChange={(value) => onInputChange('watch_hash', value)}
+            />
+          </Field>
+          <Field label="状态 Annotation 键">
+            <Input
+              value={asText(inputs.state_annotation)}
+              disabled={readOnly}
+              onChange={(event) => onInputChange('state_annotation', event.target.value)}
+              placeholder="tasknexus.io/migrations-sha256"
+            />
+          </Field>
+        </div>
+      </PanelGroup>
     </div>
   )
 }
@@ -395,33 +485,50 @@ export function K8sApplyManifestNodePanel({
   onInputChange,
 }: PluginNodeConfigPanelProps) {
   const cluster = asText(inputs.cluster)
-  const { clusters } = useClusterAndNamespaceOptions(projectId, cluster, 'default', 'Deployment')
+  const { clusters, selectedCluster } = useClusterAndNamespaceOptions(
+    projectId,
+    cluster,
+    'default',
+    'Deployment',
+  )
 
   return (
     <div className="flex flex-col gap-3">
-      <Field label="目标集群" required>
-        <Select
-          value={cluster}
+      <PanelGroup
+        title="1. 目标集群与命名空间"
+        badge={selectedCluster ? <EnvironmentBadge environment={selectedCluster.environment} /> : null}
+      >
+        <Field label="目标集群" required>
+          <Select
+            value={cluster}
+            disabled={readOnly}
+            onChange={(value) => onInputChange('cluster', String(value))}
+            options={clusters.map((item) => ({
+              value: item.slug,
+              label: item.environment ? `${item.name} (${item.environment.toUpperCase()})` : item.name,
+            }))}
+          />
+        </Field>
+        <Field label="默认命名空间">
+          <TemplateInput
+            value={asText(inputs.namespace, 'default')}
+            disabled={readOnly}
+            onChange={(value) => onInputChange('namespace', value)}
+          />
+        </Field>
+        <Switch
+          size="sm"
+          checked={asBool(inputs.dry_run, false)}
           disabled={readOnly}
-          onChange={(value) => onInputChange('cluster', String(value))}
-          options={clusters.map((item) => ({ value: item.slug, label: item.name }))}
+          onChange={(checked) => onInputChange('dry_run', checked)}
+          label="仅执行 Server-Side Dry-Run 预检"
         />
-      </Field>
-      <Field label="默认命名空间">
-        <TemplateInput
-          value={asText(inputs.namespace, 'default')}
-          disabled={readOnly}
-          onChange={(value) => onInputChange('namespace', value)}
-        />
-      </Field>
-      <Switch
-        size="sm"
-        checked={asBool(inputs.dry_run, false)}
-        disabled={readOnly}
-        onChange={(checked) => onInputChange('dry_run', checked)}
-        label="仅执行 Server-Side Dry-Run 预检"
-      />
-      <Field label="Kubernetes YAML 清单" required>
+      </PanelGroup>
+
+      <PanelGroup
+        title="2. Kubernetes YAML 清单"
+        badge={<Badge tone="gray" size="small">支持 {'${var}'}</Badge>}
+      >
         <CodeEditor
           value={asText(inputs.manifest_yaml)}
           onChange={(value) => onInputChange('manifest_yaml', value)}
@@ -429,10 +536,7 @@ export function K8sApplyManifestNodePanel({
           readOnly={readOnly}
           minHeight={220}
         />
-      </Field>
-      <Badge tone="gray" size="small">
-        支持通过 {'${variable}'} 引用工作流上下文变量
-      </Badge>
+      </PanelGroup>
     </div>
   )
 }

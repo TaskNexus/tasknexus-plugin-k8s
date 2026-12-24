@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
-import { Badge, Button, Select, StatusDot } from '@tasknexus/plugin-sdk'
+import { Badge, Button, Select, StatusDot, cn } from '@tasknexus/plugin-sdk'
 import { k8sApi } from '@/service/k8s-api'
 
 const DEFAULT_TERMINAL_FONT =
@@ -18,6 +18,7 @@ type PodExecTerminalProps = {
   podName: string
   containers: string[]
   projectId?: number | string | null
+  fillHeight?: boolean
 }
 
 export function PodExecTerminal({
@@ -26,15 +27,19 @@ export function PodExecTerminal({
   podName,
   containers,
   projectId,
+  fillHeight = false,
 }: PodExecTerminalProps) {
   const [selectedContainer, setSelectedContainer] = useState(containers[0] ?? '')
   const [status, setStatus] = useState<'connecting' | 'connected' | 'closed' | 'error'>('connecting')
   const [statusMessage, setStatusMessage] = useState('')
+  const [dimensions, setDimensions] = useState({ cols: 80, rows: 24 })
   const [reconnectSeed, setReconnectSeed] = useState(0)
   const hostElementRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    setSelectedContainer(containers[0] ?? '')
+    setSelectedContainer((current) =>
+      containers.length > 0 && !containers.includes(current) ? containers[0] : current,
+    )
   }, [podName, containers])
 
   useEffect(() => {
@@ -46,10 +51,10 @@ export function PodExecTerminal({
     const terminal = new Terminal({
       cursorBlink: true,
       fontSize: 13,
-      lineHeight: 1.35,
+      lineHeight: 1.38,
       fontFamily: resolveHostMonoFont(),
       theme: {
-        background: '#18181b',
+        background: '#131417',
         foreground: '#e4e4e7',
         cursor: '#6694ff',
         selectionBackground: 'rgba(48, 114, 255, 0.35)',
@@ -58,7 +63,16 @@ export function PodExecTerminal({
     const fitAddon = new FitAddon()
     terminal.loadAddon(fitAddon)
     terminal.open(mountElement)
-    fitAddon.fit()
+
+    const fitAndSync = () => {
+      if (mountElement.clientWidth === 0 || mountElement.clientHeight === 0) {
+        return
+      }
+      fitAddon.fit()
+      setDimensions({ cols: terminal.cols, rows: terminal.rows })
+    }
+
+    fitAndSync()
 
     let cancelled = false
     if (document.fonts?.ready) {
@@ -67,7 +81,7 @@ export function PodExecTerminal({
           return
         }
         terminal.options.fontFamily = resolveHostMonoFont()
-        fitAddon.fit()
+        fitAndSync()
       })
     }
 
@@ -90,7 +104,7 @@ export function PodExecTerminal({
 
     socket.onopen = () => {
       setStatus('connected')
-      fitAddon.fit()
+      fitAndSync()
       sendResize()
       terminal.focus()
     }
@@ -122,7 +136,7 @@ export function PodExecTerminal({
     })
 
     const resizeObserver = new ResizeObserver(() => {
-      fitAddon.fit()
+      fitAndSync()
       sendResize()
     })
     resizeObserver.observe(mountElement)
@@ -137,23 +151,33 @@ export function PodExecTerminal({
   }, [clusterId, namespace, podName, selectedContainer, projectId, reconnectSeed])
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-divider-regular bg-background-section px-3 py-2">
+    <div className={cn('flex flex-col', fillHeight ? 'h-full min-h-0' : 'gap-2.5')}>
+      <div
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-2 border-divider-subtle bg-background-section px-3 py-1.5',
+          fillHeight ? 'shrink-0 border-b' : 'rounded-lg border border-divider-regular',
+        )}
+      >
         <div className="flex items-center gap-2">
-          <div className="w-40">
-            <Select
-              size="small"
-              value={selectedContainer}
-              onChange={(value) => setSelectedContainer(String(value))}
-              options={containers.map((name) => ({ value: name, label: name }))}
-              placeholder="选择容器"
-            />
-          </div>
+          {containers.length > 0 ? (
+            <div className="w-36">
+              <Select
+                size="small"
+                value={selectedContainer}
+                onChange={(value) => setSelectedContainer(String(value))}
+                options={containers.map((name) => ({ value: name, label: name }))}
+                placeholder="选择容器"
+              />
+            </div>
+          ) : null}
           <Badge tone={status === 'connected' ? 'green' : status === 'error' ? 'red' : 'gray'} size="small">
-            <StatusDot tone={status === 'connected' ? 'success' : status === 'error' ? 'error' : 'disabled'} />
+            <StatusDot
+              tone={status === 'connected' ? 'success' : status === 'error' ? 'error' : 'disabled'}
+              pulse={status === 'connecting'}
+            />
             <span className="ml-1">
               {status === 'connected'
-                ? 'Exec 终端已连接'
+                ? 'WebSocket Exec 已连接'
                 : status === 'connecting'
                   ? '正在连接容器...'
                   : status === 'error'
@@ -163,18 +187,31 @@ export function PodExecTerminal({
           </Badge>
         </div>
         <Button size="small" variant="secondary" onClick={() => setReconnectSeed((value) => value + 1)}>
+          <span className="icon-[ri--refresh-line] size-3.5" />
           重新连接
         </Button>
       </div>
 
       {statusMessage ? (
-        <div className="rounded-lg border border-state-destructive-border bg-state-destructive-hover px-3 py-2 text-xs text-text-destructive">
+        <div className="shrink-0 border-b border-state-destructive-border bg-state-destructive-hover px-3 py-1.5 text-text-destructive system-xs-regular">
           {statusMessage}
         </div>
       ) : null}
 
-      <div className="k8s-xterm overflow-hidden rounded-lg border border-divider-regular bg-[#18181b] p-2">
-        <div ref={hostElementRef} className="h-[420px] w-full" />
+      <div
+        className={cn(
+          'k8s-xterm flex flex-col overflow-hidden bg-[#131417]',
+          fillHeight ? 'min-h-0 flex-1' : 'rounded-lg border border-divider-regular',
+        )}
+      >
+        <div ref={hostElementRef} className={cn('w-full p-2', fillHeight ? 'min-h-0 flex-1' : 'h-[400px]')} />
+        <div className="flex shrink-0 items-center justify-between border-t border-white/10 bg-[#18191d] px-3 py-1 text-[#a1a1aa] system-2xs-regular tabular-nums">
+          <span>
+            PTY {dimensions.cols}×{dimensions.rows} · {namespace}/{podName}
+            {selectedContainer ? ` (${selectedContainer})` : ''}
+          </span>
+          <span>容器 Web Exec 会话已纳入平台审计</span>
+        </div>
       </div>
     </div>
   )

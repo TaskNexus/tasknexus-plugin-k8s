@@ -390,6 +390,13 @@ export const k8sKeys = {
     ['k8s', 'configs', clusterId, namespace, reveal, projectId ?? 'all'] as const,
   events: (clusterId: number, namespace: string, projectId?: number | string | null) =>
     ['k8s', 'events', clusterId, namespace, projectId ?? 'all'] as const,
+  resourceYaml: (
+    clusterId: number,
+    namespace: string,
+    kind: string,
+    name: string,
+    projectId?: number | string | null,
+  ) => ['k8s', 'yaml', clusterId, namespace, kind, name, projectId ?? 'all'] as const,
   auditLogs: (clusterId?: number | null, namespace?: string, projectId?: number | string | null) =>
     ['k8s', 'audit-logs', clusterId ?? 'all', namespace ?? '', projectId ?? 'all'] as const,
 }
@@ -744,6 +751,33 @@ export const k8sApi = {
   ): Promise<{ configmaps: K8sConfigMapItem[]; secrets: K8sSecretItem[] }> {
     const response = await http.get(`/api/k8s/clusters/${clusterId}/configs/`, {
       params: buildParams({ namespace, reveal_secrets: revealSecrets, project_id: projectId }),
+    })
+    return response.data
+  },
+
+  async updateConfigMap(
+    clusterId: number,
+    namespace: string,
+    name: string,
+    data: Record<string, string>,
+    projectId?: number | string | null,
+  ): Promise<K8sConfigMapItem> {
+    const response = await http.patch<K8sConfigMapItem>(
+      `/api/k8s/clusters/${clusterId}/configmaps/${encodeURIComponent(name)}/`,
+      { namespace, data, project_id: projectId },
+    )
+    return response.data
+  },
+
+  async getResourceYaml(
+    clusterId: number,
+    namespace: string,
+    kind: string,
+    name: string,
+    projectId?: number | string | null,
+  ): Promise<{ kind: string; name: string; namespace: string; yaml: string }> {
+    const response = await http.get(`/api/k8s/clusters/${clusterId}/yaml/`, {
+      params: buildParams({ namespace, kind, name, project_id: projectId }),
     })
     return response.data
   },

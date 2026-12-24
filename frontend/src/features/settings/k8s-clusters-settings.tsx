@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
+import { useNavigate } from 'react-router'
 import {
   Badge,
   Button,
@@ -20,6 +21,7 @@ import {
   StatusDot,
   Tabs,
   Textarea,
+  cn,
   confirm,
   errorMessage,
   formatRelative,
@@ -28,6 +30,7 @@ import {
   type PluginGeneralSettingsSectionProps,
   type StatusDotTone,
 } from '@tasknexus/plugin-sdk'
+import { ClusterMonogramAvatar } from '@/features/console/components/k8s-primitives'
 import {
   k8sApi,
   k8sKeys,
@@ -38,6 +41,7 @@ import {
   type K8sGitLabSyncSource,
   type K8sGitLabSyncSourcePayload,
   type K8sMissingContextPolicy,
+  type K8sProjectBinding,
 } from '@/service/k8s-api'
 
 type SettingsTab = 'clusters' | 'sync-sources' | 'bindings'
@@ -186,6 +190,7 @@ function resolveClusterStatusTone(cluster: K8sCluster, testError?: string): Stat
 
 export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionProps) {
   const { t } = useTranslation('k8sSettings')
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const projectsQuery = useProjects()
   const projects = projectsQuery.data ?? []
@@ -211,6 +216,7 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
   const [parsedContexts, setParsedContexts] = useState<string[]>([])
 
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
+  const [editingBinding, setEditingBinding] = useState<K8sProjectBinding | null>(null)
   const [bindingProjectId, setBindingProjectId] = useState<string>('')
   const [bindingClusterId, setBindingClusterId] = useState<string>('')
   const [bindingNamespaces, setBindingNamespaces] = useState('default')
@@ -409,24 +415,35 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
     }
   }
 
-  const createBindingMutation = useMutation({
+  const saveBindingMutation = useMutation({
     mutationFn: () => {
       const namespaces = parsePatternText(bindingNamespaces)
+      const defaultNamespace = bindingDefaultNamespace.trim() || namespaces[0] || 'default'
+      if (editingBinding) {
+        return k8sApi.updateBinding(editingBinding.id, {
+          allowed_namespaces: namespaces,
+          default_namespace: defaultNamespace,
+          allow_exec: bindingAllowExec,
+          allow_ai_write: bindingAllowAiWrite,
+        })
+      }
       return k8sApi.createBinding({
         project: Number(bindingProjectId),
         cluster: Number(bindingClusterId),
         allowed_namespaces: namespaces,
-        default_namespace: bindingDefaultNamespace.trim() || namespaces[0] || 'default',
+        default_namespace: defaultNamespace,
         allow_exec: bindingAllowExec,
         allow_ai_write: bindingAllowAiWrite,
       })
     },
     onSuccess: () => {
-      toast.success(t('bindings.createdSuccess'))
+      toast.success(editingBinding ? t('bindings.updatedSuccess') : t('bindings.createdSuccess'))
       setBindingDialogOpen(false)
+      setEditingBinding(null)
       refreshAll()
     },
-    onError: (error) => toast.error(errorMessage(error, t('bindings.createFailed'))),
+    onError: (error) =>
+      toast.error(errorMessage(error, editingBinding ? t('bindings.updateFailed') : t('bindings.createFailed'))),
   })
 
   const deleteBindingMutation = useMutation({
@@ -481,12 +498,24 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
   }
 
   const handleOpenCreateBinding = () => {
+    setEditingBinding(null)
     setBindingProjectId(String(projects[0]?.id ?? ''))
     setBindingClusterId(String(clusters[0]?.id ?? ''))
     setBindingNamespaces('default')
     setBindingDefaultNamespace('default')
     setBindingAllowExec(true)
     setBindingAllowAiWrite(false)
+    setBindingDialogOpen(true)
+  }
+
+  const handleOpenEditBinding = (binding: K8sProjectBinding) => {
+    setEditingBinding(binding)
+    setBindingProjectId(String(binding.project))
+    setBindingClusterId(String(binding.cluster))
+    setBindingNamespaces(binding.allowed_namespaces.join(', '))
+    setBindingDefaultNamespace(binding.default_namespace)
+    setBindingAllowExec(binding.allow_exec)
+    setBindingAllowAiWrite(binding.allow_ai_write)
     setBindingDialogOpen(true)
   }
 
@@ -693,29 +722,44 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                   const testError = clusterTestErrors[cluster.id]
                   const statusTone = resolveClusterStatusTone(cluster, testError)
                   return (
-                    <Panel key={cluster.id} className="flex flex-col justify-between gap-3 p-4">
-                      <div className="flex flex-col gap-2">
+                    <Panel
+                      key={cluster.id}
+                      className={cn(
+                        'flex flex-col justify-between gap-3 border-l-2 p-4 transition-colors hover:bg-background-default-hover/50',
+                        !cluster.enabled
+                          ? 'border-l-divider-deep opacity-75'
+                          : statusTone === 'success'
+                            ? 'border-l-state-success-solid'
+                            : statusTone === 'error'
+                              ? 'border-l-state-destructive-solid'
+                              : 'border-l-state-accent-solid',
+                      )}
+                    >
+                      <div className="flex flex-col gap-2.5">
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex min-w-0 flex-col gap-0.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-text-primary system-sm-semibold">{cluster.name}</span>
-                              {cluster.environment ? (
-                                <Badge tone={ENV_TONE[cluster.environment]} size="small" uppercase>
-                                  {cluster.environment}
-                                </Badge>
-                              ) : null}
-                              {cluster.is_default ? (
-                                <Badge tone="blue" size="small">
-                                  {t('clusters.defaultBadge')}
-                                </Badge>
-                              ) : null}
-                              {!cluster.enabled ? (
-                                <Badge tone="red" size="small">
-                                  {t('clusters.disabledBadge')}
-                                </Badge>
-                              ) : null}
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <ClusterMonogramAvatar cluster={cluster} size="sm" />
+                            <div className="flex min-w-0 flex-col gap-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-text-primary system-sm-semibold">{cluster.name}</span>
+                                {cluster.environment ? (
+                                  <Badge tone={ENV_TONE[cluster.environment]} size="small" uppercase>
+                                    {cluster.environment}
+                                  </Badge>
+                                ) : null}
+                                {cluster.is_default ? (
+                                  <Badge tone="blue" size="small">
+                                    {t('clusters.defaultBadge')}
+                                  </Badge>
+                                ) : null}
+                                {!cluster.enabled ? (
+                                  <Badge tone="red" size="small">
+                                    {t('clusters.disabledBadge')}
+                                  </Badge>
+                                ) : null}
+                              </div>
+                              <span className="truncate text-text-tertiary system-xs-regular">{cluster.slug}</span>
                             </div>
-                            <span className="text-text-tertiary system-xs-regular">{cluster.slug}</span>
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1">
@@ -745,7 +789,7 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2 text-text-secondary system-xs-regular">
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg bg-background-section px-2.5 py-1.5 text-text-secondary system-xs-regular">
                           <StatusDot tone={statusTone} />
                           {!cluster.enabled ? (
                             <span className="text-text-tertiary">{t('clusters.disabledStatus')}</span>
@@ -753,14 +797,16 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                             <span className="text-text-destructive">{testError}</span>
                           ) : cluster.last_version ? (
                             <>
-                              <span className="tabular-nums">{cluster.last_version}</span>
+                              <span className="tabular-nums text-text-primary system-xs-semibold">
+                                {cluster.last_version}
+                              </span>
                               {cluster.last_node_count > 0 ? (
                                 <span className="tabular-nums">
                                   · {t('clusters.nodeCount', { count: cluster.last_node_count })}
                                 </span>
                               ) : null}
                               {cluster.last_latency_ms !== null ? (
-                                <span className="tabular-nums">· {cluster.last_latency_ms}ms</span>
+                                <span className="tabular-nums text-text-success">· {cluster.last_latency_ms}ms</span>
                               ) : null}
                             </>
                           ) : cluster.last_checked_at ? (
@@ -1039,11 +1085,27 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                           </td>
                           <td className="px-4 py-3">
                             <div className="flex flex-wrap gap-1">
-                              {binding.allowed_namespaces.map((pattern) => (
-                                <Badge key={pattern} tone="gray" size="small">
-                                  {pattern}
-                                </Badge>
-                              ))}
+                              {binding.allowed_namespaces.map((pattern) =>
+                                pattern.includes('*') ? (
+                                  <Badge key={pattern} tone="gray" size="small">
+                                    {pattern}
+                                  </Badge>
+                                ) : (
+                                  <button
+                                    key={pattern}
+                                    type="button"
+                                    onClick={() =>
+                                      navigate(
+                                        `/k8s?clusterId=${binding.cluster}&namespace=${encodeURIComponent(pattern)}`,
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-md bg-badge-accent-bg px-1.5 py-0.5 text-text-accent transition-colors system-2xs-semibold hover:bg-state-accent-hover-alt"
+                                  >
+                                    <span>{pattern}</span>
+                                    <span className="icon-[ri--arrow-right-up-line] size-3" />
+                                  </button>
+                                ),
+                              )}
                             </div>
                           </td>
                           <td className="px-4 py-3 text-text-secondary system-xs-regular">
@@ -1060,16 +1122,25 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
                             </Badge>
                           </td>
                           <td className="px-5 py-3 text-right">
-                            <Button
-                              size="small"
-                              variant="ghost"
-                              tone="destructive"
-                              onClick={() =>
-                                void handleRevokeBinding(binding.id, binding.project_name, binding.cluster_name)
-                              }
-                            >
-                              {t('common.revoke')}
-                            </Button>
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                size="small"
+                                variant="secondary"
+                                onClick={() => handleOpenEditBinding(binding)}
+                              >
+                                {t('common.edit')}
+                              </Button>
+                              <Button
+                                size="small"
+                                variant="ghost"
+                                tone="destructive"
+                                onClick={() =>
+                                  void handleRevokeBinding(binding.id, binding.project_name, binding.cluster_name)
+                                }
+                              >
+                                {t('common.revoke')}
+                              </Button>
+                            </div>
                           </td>
                         </tr>
                       ))
@@ -1443,8 +1514,20 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
 
         <Dialog
           open={bindingDialogOpen}
-          onOpenChange={setBindingDialogOpen}
-          title={t('bindingDialog.title')}
+          onOpenChange={(open) => {
+            setBindingDialogOpen(open)
+            if (!open) {
+              setEditingBinding(null)
+            }
+          }}
+          title={
+            editingBinding
+              ? t('bindingDialog.editTitle', {
+                  project: editingBinding.project_name,
+                  cluster: editingBinding.cluster_name,
+                })
+              : t('bindingDialog.title')
+          }
           footer={
             <div className="flex justify-end gap-2">
               <Button variant="secondary" onClick={() => setBindingDialogOpen(false)}>
@@ -1453,10 +1536,10 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
               <Button
                 variant="primary"
                 disabled={!isBindingFormValid}
-                loading={createBindingMutation.isPending}
-                onClick={() => createBindingMutation.mutate()}
+                loading={saveBindingMutation.isPending}
+                onClick={() => saveBindingMutation.mutate()}
               >
-                {t('bindingDialog.confirmAction')}
+                {editingBinding ? t('bindingDialog.saveAction') : t('bindingDialog.confirmAction')}
               </Button>
             </div>
           }
@@ -1464,6 +1547,7 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
           <div className="flex flex-col gap-3">
             <Field label={t('bindingDialog.projectLabel')} required>
               <Select
+                disabled={Boolean(editingBinding)}
                 value={bindingProjectId}
                 onChange={(value) => setBindingProjectId(String(value))}
                 options={projects.map((project) => ({ value: String(project.id), label: project.name }))}
@@ -1471,6 +1555,7 @@ export function K8sClustersSettingsPanel(_props: PluginGeneralSettingsSectionPro
             </Field>
             <Field label={t('bindingDialog.clusterLabel')} required>
               <Select
+                disabled={Boolean(editingBinding)}
                 value={bindingClusterId}
                 onChange={(value) => setBindingClusterId(String(value))}
                 options={clusters.map((cluster) => ({
