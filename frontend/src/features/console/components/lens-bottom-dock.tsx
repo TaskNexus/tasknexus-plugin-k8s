@@ -307,7 +307,7 @@ export function LensBottomDock({
             : undefined
       }
       className={cn(
-        'flex shrink-0 flex-col border-t border-divider-deep bg-components-panel-bg shadow-md',
+        'mx-4 mb-2 flex shrink-0 flex-col overflow-hidden rounded-xl border-[0.5px] border-components-panel-border bg-components-panel-bg shadow-xs',
         !isExpanded && 'h-9',
       )}
     >

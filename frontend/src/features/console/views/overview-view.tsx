@@ -16,7 +16,7 @@ import {
   parseCpuToCores,
   parseMemoryToGiB,
 } from '@/features/console/components/k8s-primitives'
-import type { LensResourceView } from '@/features/console/components/lens-resource-tree'
+import type { K8sResourceView } from '@/features/console/components/k8s-sidebar'
 import { useK8sDockStore } from '@/features/console/k8s-dock-store'
 import type { K8sEventItem, K8sNodeItem, K8sOverview, K8sPod } from '@/service/k8s-api'
 
@@ -38,7 +38,7 @@ export function OverviewView({
   events: K8sEventItem[]
   loading: boolean
   canExec: boolean
-  onNavigateView: (view: LensResourceView) => void
+  onNavigateView: (view: K8sResourceView) => void
   onInspectPod: (pod: K8sPod) => void
 }) {
   const navigate = useNavigate()

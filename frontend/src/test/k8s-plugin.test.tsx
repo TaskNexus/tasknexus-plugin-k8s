@@ -9,6 +9,7 @@ import { confirm, http } from '@tasknexus/plugin-sdk'
 import { K8sConsoleLayout } from '@/features/console/k8s-console-layout'
 import { useK8sDockStore } from '@/features/console/k8s-dock-store'
 import K8sConsolePage from '@/features/console/pages/k8s-console-page'
+import K8sWorkloadDetailPage from '@/features/console/pages/k8s-workload-detail-page'
 import { K8sClustersSettingsPanel } from '@/features/settings/k8s-clusters-settings'
 import { K8sProjectSettingsPanel } from '@/features/settings/k8s-project-settings'
 import { K8sSetImageNodePanel } from '@/features/workflow/k8s-node-panels'
@@ -170,6 +171,7 @@ describe('k8sPlugin', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     vi.mocked(confirm).mockResolvedValue(true)
+    window.localStorage.clear()
     useK8sDockStore.getState().reset()
   })
 
@@ -286,7 +288,7 @@ describe('k8sPlugin', () => {
     )
   })
 
-  it('renders Lens console with hotbar, resource tree, object inspector, ConfigMap editor, and bottom dock', async () => {
+  it('renders console with floating sidebar, object inspector, ConfigMap editor, and bottom dock', async () => {
     const sampleWorkload: K8sWorkload = {
       kind: 'Deployment',
       name: 'match-gateway',
@@ -430,6 +432,204 @@ describe('k8sPlugin', () => {
         null,
       ),
     )
+  })
+
+  it('supports unified floating sidebar cluster/namespace popovers, collapse state, prod guard, and detail route sync', async () => {
+    const sampleWorkload: K8sWorkload = {
+      kind: 'Deployment',
+      name: 'match-gateway',
+      namespace: 'game-prod',
+      desired_replicas: 3,
+      ready_replicas: 2,
+      updated_replicas: 3,
+      available_replicas: 2,
+      health: 'degraded',
+      strategy: 'RollingUpdate',
+      revision: '31',
+      containers: [{ name: 'gateway', image: 'registry.gem.io/game/match:v1.9.8' }],
+      images: ['registry.gem.io/game/match:v1.9.8'],
+      selector: { app: 'match-gateway' },
+      labels: { app: 'match-gateway' },
+      annotations: {},
+      created_at: '2026-12-21T00:00:00Z',
+    }
+    vi.spyOn(k8sApi, 'listClusters').mockResolvedValue(sampleClusters)
+    vi.spyOn(k8sApi, 'listNamespaces').mockResolvedValue({
+      namespaces: ['game-prod', 'default'],
+      default_namespace: 'game-prod',
+    })
+    vi.spyOn(k8sApi, 'getOverview').mockResolvedValue({
+      namespace: 'game-prod',
+      deployment_total: 1,
+      deployment_healthy: 0,
+      statefulset_total: 0,
+      daemonset_total: 0,
+      pod_total: 3,
+      pod_ready: 2,
+      abnormal_pods: [
+        {
+          name: 'match-gateway-7d89f4c-x9k2p',
+          namespace: 'game-prod',
+          phase: 'Running',
+          status: 'CrashLoopBackOff',
+          healthy: false,
+          ready: '0/1',
+          ready_count: 0,
+          total_count: 1,
+          restarts: 14,
+          node_name: 'node-hz-03',
+          pod_ip: '10.244.2.81',
+          created_at: '2026-12-21T00:00:00Z',
+          labels: { app: 'match-gateway' },
+          containers: [],
+          init_containers: [],
+          last_termination: null,
+        },
+      ],
+      warning_event_count: 2,
+      recent_warnings: [],
+      recent_change_count: 4,
+    })
+    vi.spyOn(k8sApi, 'listNodes').mockResolvedValue([])
+    vi.spyOn(k8sApi, 'listEvents').mockResolvedValue([])
+    vi.spyOn(k8sApi, 'getWorkloadDetail').mockResolvedValue({
+      workload: sampleWorkload,
+      pods: [],
+      events: [],
+      revisions: [],
+      yaml: 'kind: Deployment\nmetadata:\n  name: match-gateway\n',
+    })
+    vi.spyOn(k8sApi, 'diagnoseWorkload').mockResolvedValue({
+      cluster: 'prod-hz',
+      namespace: 'game-prod',
+      kind: 'Deployment',
+      name: 'match-gateway',
+      health: 'degraded',
+      ready: '2/3',
+      findings: ['存在异常副本'],
+      suggestions: [],
+      abnormal_pods: [],
+      warning_events: [],
+      error_logs: [],
+      rollback_candidate: null,
+    })
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/k8s" element={<K8sConsoleLayout />}>
+          <Route index element={<K8sConsolePage />} />
+          <Route
+            path="clusters/:clusterId/namespaces/:namespace/workloads/:kind/:name"
+            element={<K8sWorkloadDetailPage />}
+          />
+        </Route>
+      </Routes>,
+      ['/k8s?clusterId=1&namespace=game-prod'],
+    )
+
+    await screen.findByText('Cluster Overview')
+    expect(screen.getByText('2 集群')).toBeInTheDocument()
+    expect(screen.getByText('生产二次确认保护')).toBeInTheDocument()
+    expect(screen.getByText('v1.29.4 · 6 Nodes · 42ms')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '切换命名空间：game-prod' }))
+    const namespaceSearch = await screen.findByPlaceholderText('筛选命名空间 (2)...')
+    fireEvent.change(namespaceSearch, { target: { value: 'def' } })
+    fireEvent.click(screen.getByRole('button', { name: 'default' }))
+    await screen.findByRole('button', { name: '切换命名空间：default' })
+
+    fireEvent.click(screen.getByRole('button', { name: '折叠集群导航' }))
+    expect(window.localStorage.getItem('tasknexus.k8s.sidebarCollapsed')).toBe('true')
+    expect(screen.getByTestId('k8s-nav-alert-pods')).toBeInTheDocument()
+    expect(screen.getByTestId('k8s-nav-alert-events')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '展开集群导航' }))
+    expect(window.localStorage.getItem('tasknexus.k8s.sidebarCollapsed')).toBe('false')
+
+    fireEvent.click(screen.getByRole('button', { name: '切换集群：杭州生产集群' }))
+    const clusterSearch = screen.getByPlaceholderText('搜索集群名称、标识或环境...')
+    fireEvent.change(clusterSearch, { target: { value: 'dev-disabled' } })
+    fireEvent.click(screen.getByRole('button', { name: /已停用测试集群/ }))
+
+    await screen.findByRole('button', { name: '切换集群：已停用测试集群' })
+    expect(screen.queryByText('生产二次确认保护')).not.toBeInTheDocument()
+  })
+
+  it('keeps sidebar mounted and highlights active workload kind on workload detail route', async () => {
+    const sampleWorkload: K8sWorkload = {
+      kind: 'StatefulSet',
+      name: 'game-db',
+      namespace: 'game-prod',
+      desired_replicas: 3,
+      ready_replicas: 3,
+      updated_replicas: 3,
+      available_replicas: 3,
+      health: 'healthy',
+      strategy: 'RollingUpdate',
+      revision: '5',
+      containers: [{ name: 'db', image: 'postgres:16' }],
+      images: ['postgres:16'],
+      selector: { app: 'game-db' },
+      labels: { app: 'game-db' },
+      annotations: {},
+      created_at: '2026-12-21T00:00:00Z',
+    }
+    vi.spyOn(k8sApi, 'listClusters').mockResolvedValue(sampleClusters)
+    vi.spyOn(k8sApi, 'listNamespaces').mockResolvedValue({
+      namespaces: ['game-prod'],
+      default_namespace: 'game-prod',
+    })
+    vi.spyOn(k8sApi, 'getOverview').mockResolvedValue({
+      namespace: 'game-prod',
+      deployment_total: 1,
+      deployment_healthy: 1,
+      statefulset_total: 2,
+      daemonset_total: 0,
+      pod_total: 3,
+      pod_ready: 3,
+      abnormal_pods: [],
+      warning_event_count: 0,
+      recent_warnings: [],
+      recent_change_count: 0,
+    })
+    vi.spyOn(k8sApi, 'getWorkloadDetail').mockResolvedValue({
+      workload: sampleWorkload,
+      pods: [],
+      events: [],
+      revisions: [],
+      yaml: 'kind: StatefulSet\nmetadata:\n  name: game-db\n',
+    })
+    vi.spyOn(k8sApi, 'diagnoseWorkload').mockResolvedValue({
+      cluster: 'prod-hz',
+      namespace: 'game-prod',
+      kind: 'StatefulSet',
+      name: 'game-db',
+      health: 'healthy',
+      ready: '3/3',
+      findings: ['运行健康'],
+      suggestions: [],
+      abnormal_pods: [],
+      warning_events: [],
+      error_logs: [],
+      rollback_candidate: null,
+    })
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/k8s" element={<K8sConsoleLayout />}>
+          <Route index element={<K8sConsolePage />} />
+          <Route
+            path="clusters/:clusterId/namespaces/:namespace/workloads/:kind/:name"
+            element={<K8sWorkloadDetailPage />}
+          />
+        </Route>
+      </Routes>,
+      ['/k8s/clusters/1/namespaces/game-prod/workloads/StatefulSet/game-db'],
+    )
+
+    await screen.findByText('game-db')
+    const statefulSetsButtons = screen.getAllByRole('button', { name: /StatefulSets/ })
+    expect(statefulSetsButtons[0]).toHaveAttribute('aria-current', 'page')
   })
 
   it('renders grouped workflow node panel with live online workload preview', async () => {

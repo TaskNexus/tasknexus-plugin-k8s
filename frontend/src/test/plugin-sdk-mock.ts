@@ -1,4 +1,12 @@
-import { createElement, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
+import {
+  cloneElement,
+  createElement,
+  useState,
+  type InputHTMLAttributes,
+  type ReactElement,
+  type ReactNode,
+  type TextareaHTMLAttributes,
+} from 'react'
 import { vi } from 'vitest'
 
 export function definePlugin<T>(plugin: T): T {
@@ -176,6 +184,47 @@ export function IconButton({
 
 export function Tooltip({ children }: { content?: ReactNode; side?: string; children: ReactNode }) {
   return createElement('span', null, children)
+}
+
+export function Popover({
+  trigger,
+  children,
+  open,
+  onOpenChange,
+}: {
+  trigger: ReactElement<{ onClick?: () => void }>
+  children: ReactNode | ((close: () => void) => ReactNode)
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  side?: string
+  align?: string
+  sideOffset?: number
+  className?: string
+}) {
+  const [innerOpen, setInnerOpen] = useState(false)
+  const isOpen = open ?? innerOpen
+  const setOpen = (next: boolean) => {
+    setInnerOpen(next)
+    onOpenChange?.(next)
+  }
+  const triggerNode = cloneElement(trigger, {
+    onClick: () => {
+      trigger.props.onClick?.()
+      setOpen(!isOpen)
+    },
+  })
+  return createElement(
+    'div',
+    null,
+    triggerNode,
+    isOpen
+      ? createElement(
+          'div',
+          { role: 'dialog' },
+          typeof children === 'function' ? children(() => setOpen(false)) : children,
+        )
+      : null,
+  )
 }
 
 export function DropdownMenu({

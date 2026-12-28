@@ -17,10 +17,54 @@ import {
   useCurrentProjectId,
   usePermission,
 } from '@tasknexus/plugin-sdk'
+import { K8sSidebar, type K8sResourceView } from '@/features/console/components/k8s-sidebar'
 import { LensBottomDock } from '@/features/console/components/lens-bottom-dock'
-import { LensClusterHotbar } from '@/features/console/components/lens-cluster-hotbar'
 import { useK8sDockStore } from '@/features/console/k8s-dock-store'
 import { k8sApi, k8sKeys, type K8sCluster } from '@/service/k8s-api'
+
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'tasknexus.k8s.sidebarCollapsed'
+
+const VALID_VIEWS = new Set<K8sResourceView>([
+  'overview',
+  'nodes',
+  'pods',
+  'deployments',
+  'statefulsets',
+  'daemonsets',
+  'jobs',
+  'cronjobs',
+  'configmaps',
+  'secrets',
+  'services',
+  'ingresses',
+  'events',
+  'audit',
+])
+
+function resolveViewFromRoute(
+  searchParams: URLSearchParams,
+  workloadKind?: string,
+): K8sResourceView {
+  if (workloadKind) {
+    if (workloadKind === 'StatefulSet') return 'statefulsets'
+    if (workloadKind === 'DaemonSet') return 'daemonsets'
+    return 'deployments'
+  }
+  const direct = searchParams.get('view')
+  if (direct && VALID_VIEWS.has(direct as K8sResourceView)) {
+    return direct as K8sResourceView
+  }
+  const legacyTab = searchParams.get('tab')
+  if (legacyTab === 'workloads') return 'deployments'
+  if (legacyTab === 'pods') return 'pods'
+  if (legacyTab === 'jobs') return 'jobs'
+  if (legacyTab === 'network') return 'services'
+  if (legacyTab === 'configs') return 'configmaps'
+  if (legacyTab === 'nodes') return 'nodes'
+  if (legacyTab === 'events') return 'events'
+  if (legacyTab === 'audit') return 'audit'
+  return 'overview'
+}
 
 export interface K8sConsoleOutletContext {
   clusters: K8sCluster[]
@@ -29,8 +73,10 @@ export interface K8sConsoleOutletContext {
   selectedNamespace: string
   namespaces: string[]
   projectId: number | string | null
+  activeView: K8sResourceView
   selectCluster: (clusterId: number) => void
   selectNamespace: (namespace: string) => void
+  selectView: (view: K8sResourceView) => void
 }
 
 export function useK8sConsoleContext() {
@@ -40,7 +86,7 @@ export function useK8sConsoleContext() {
 export function K8sConsoleLayout() {
   const navigate = useNavigate()
   const currentProjectId = useCurrentProjectId()
-  const params = useParams<{ clusterId?: string; namespace?: string }>()
+  const params = useParams<{ clusterId?: string; namespace?: string; kind?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const canApply = usePermission('k8s.apply', currentProjectId)
   const canManage = usePermission('k8s.manage')
@@ -55,6 +101,9 @@ export function K8sConsoleLayout() {
   )
   const [selectedNamespace, setSelectedNamespace] = useState<string>(
     routeNamespace || searchParams.get('namespace') || '',
+  )
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true',
   )
 
   useEffect(() => {
@@ -109,6 +158,23 @@ export function K8sConsoleLayout() {
     }
   }, [namespacesQuery.data, selectedNamespace, routeNamespace])
 
+  const resolvedNamespace = selectedNamespace || activeCluster?.default_namespace || 'default'
+  const activeView = resolveViewFromRoute(searchParams, params.kind)
+
+  const overviewQuery = useQuery({
+    queryKey: k8sKeys.overview(activeCluster?.id ?? 0, resolvedNamespace, currentProjectId),
+    queryFn: () => k8sApi.getOverview(activeCluster!.id, resolvedNamespace, currentProjectId),
+    enabled: Boolean(activeCluster?.id),
+  })
+
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((current) => {
+      const next = !current
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(next))
+      return next
+    })
+  }
+
   const selectCluster = (nextClusterId: number) => {
     if (nextClusterId === selectedClusterId) {
       return
@@ -128,9 +194,28 @@ export function K8sConsoleLayout() {
 
   const selectNamespace = (nextNamespace: string) => {
     setSelectedNamespace(nextNamespace)
-    if (!params.clusterId) {
+    if (params.clusterId) {
+      navigate(
+        `/k8s?clusterId=${activeCluster!.id}&namespace=${encodeURIComponent(nextNamespace)}&view=${activeView}`,
+      )
+    } else {
       const nextParams = new URLSearchParams(searchParams)
       nextParams.set('namespace', nextNamespace)
+      setSearchParams(nextParams, { replace: true })
+    }
+  }
+
+  const selectView = (nextView: K8sResourceView) => {
+    if (params.clusterId) {
+      navigate(
+        `/k8s?clusterId=${activeCluster!.id}&namespace=${encodeURIComponent(resolvedNamespace)}&view=${nextView}`,
+      )
+    } else {
+      const nextParams = new URLSearchParams(searchParams)
+      nextParams.set('clusterId', String(activeCluster!.id))
+      nextParams.set('namespace', resolvedNamespace)
+      nextParams.set('view', nextView)
+      nextParams.delete('tab')
       setSearchParams(nextParams, { replace: true })
     }
   }
@@ -165,7 +250,7 @@ export function K8sConsoleLayout() {
     )
   }
 
-  const resolvedNamespace = selectedNamespace || activeCluster.default_namespace || 'default'
+  const overview = overviewQuery.data
 
   const contextValue: K8sConsoleOutletContext = {
     clusters,
@@ -174,17 +259,36 @@ export function K8sConsoleLayout() {
     selectedNamespace: resolvedNamespace,
     namespaces,
     projectId: currentProjectId,
+    activeView,
     selectCluster,
     selectNamespace,
+    selectView,
   }
 
   return (
     <div className="flex h-full min-h-0 w-full overflow-hidden bg-background-body">
-      <LensClusterHotbar
+      <K8sSidebar
         clusters={clusters}
-        selectedClusterId={activeCluster.id}
+        activeCluster={activeCluster}
+        namespaces={namespaces}
+        selectedNamespace={resolvedNamespace}
+        activeView={activeView}
+        collapsed={sidebarCollapsed}
         canManage={canManage}
+        onToggleCollapse={toggleSidebarCollapsed}
         onSelectCluster={selectCluster}
+        onSelectNamespace={selectNamespace}
+        onSelectView={selectView}
+        counts={{
+          pods: overview?.pod_total,
+          abnormalPods: overview?.abnormal_pods.length,
+          deployments: overview?.deployment_total,
+          statefulsets: overview?.statefulset_total,
+          daemonsets: overview?.daemonset_total,
+          nodes: activeCluster.last_node_count || undefined,
+          warningEvents: overview?.warning_event_count,
+          auditCount: overview?.recent_change_count,
+        }}
       />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <div className="flex min-h-0 flex-1 overflow-hidden">

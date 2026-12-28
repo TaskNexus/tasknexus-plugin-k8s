@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useSearchParams } from 'react-router'
 import {
   Badge,
   Button,
@@ -15,10 +14,9 @@ import {
   type InspectedResource,
 } from '@/features/console/components/lens-object-inspector'
 import {
-  LensResourceTree,
-  MobileLensResourceNav,
-  type LensResourceView,
-} from '@/features/console/components/lens-resource-tree'
+  MobileK8sResourceNav,
+  type K8sResourceView,
+} from '@/features/console/components/k8s-sidebar'
 import { ProdConfirmDialog } from '@/features/console/components/prod-confirm-dialog'
 import {
   ScaleWorkloadDialog,
@@ -48,7 +46,7 @@ import {
   type K8sWorkloadKind,
 } from '@/service/k8s-api'
 
-const VIEW_TITLES: Record<LensResourceView, string> = {
+const VIEW_TITLES: Record<K8sResourceView, string> = {
   overview: 'Cluster Overview',
   nodes: 'Nodes',
   pods: 'Pods',
@@ -65,24 +63,7 @@ const VIEW_TITLES: Record<LensResourceView, string> = {
   audit: 'Audit Logs',
 }
 
-function parseInitialView(searchParams: URLSearchParams): LensResourceView {
-  const direct = searchParams.get('view')
-  if (direct && direct in VIEW_TITLES) {
-    return direct as LensResourceView
-  }
-  const legacyTab = searchParams.get('tab')
-  if (legacyTab === 'workloads') return 'deployments'
-  if (legacyTab === 'pods') return 'pods'
-  if (legacyTab === 'jobs') return 'jobs'
-  if (legacyTab === 'network') return 'services'
-  if (legacyTab === 'configs') return 'configmaps'
-  if (legacyTab === 'nodes') return 'nodes'
-  if (legacyTab === 'events') return 'events'
-  if (legacyTab === 'audit') return 'audit'
-  return 'overview'
-}
-
-function workloadKindForView(view: LensResourceView): K8sWorkloadKind | null {
+function workloadKindForView(view: K8sResourceView): K8sWorkloadKind | null {
   if (view === 'deployments') return 'Deployment'
   if (view === 'statefulsets') return 'StatefulSet'
   if (view === 'daemonsets') return 'DaemonSet'
@@ -91,7 +72,6 @@ function workloadKindForView(view: LensResourceView): K8sWorkloadKind | null {
 
 export default function K8sConsolePage() {
   const queryClient = useQueryClient()
-  const [searchParams, setSearchParams] = useSearchParams()
   const {
     clusters,
     activeCluster,
@@ -99,8 +79,10 @@ export default function K8sConsolePage() {
     selectedNamespace,
     namespaces,
     projectId,
+    activeView,
     selectCluster,
     selectNamespace,
+    selectView,
   } = useK8sConsoleContext()
 
   const canOperate = usePermission('k8s.operate', projectId)
@@ -110,8 +92,6 @@ export default function K8sConsolePage() {
   const canManage = usePermission('k8s.manage')
   const openYamlTab = useK8sDockStore((state) => state.openYamlTab)
 
-  const [activeView, setActiveView] = useState<LensResourceView>(() => parseInitialView(searchParams))
-  const [treeCollapsed, setTreeCollapsed] = useState(false)
   const [searchText, setSearchText] = useState('')
   const [revealSecrets, setRevealSecrets] = useState(false)
   const [inspected, setInspected] = useState<InspectedResource | null>(null)
@@ -125,16 +105,6 @@ export default function K8sConsolePage() {
     setInspected(null)
     setSearchText('')
   }, [selectedClusterId, selectedNamespace, activeView])
-
-  const handleSelectView = (view: LensResourceView) => {
-    setActiveView(view)
-    const nextParams = new URLSearchParams(searchParams)
-    nextParams.set('clusterId', String(selectedClusterId))
-    nextParams.set('namespace', selectedNamespace)
-    nextParams.set('view', view)
-    nextParams.delete('tab')
-    setSearchParams(nextParams, { replace: true })
-  }
 
   const workloadKind = workloadKindForView(activeView)
 
@@ -283,30 +253,12 @@ export default function K8sConsolePage() {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-      <LensResourceTree
-        cluster={activeCluster}
-        activeView={activeView}
-        collapsed={treeCollapsed}
-        onToggleCollapse={() => setTreeCollapsed((value) => !value)}
-        onSelectView={handleSelectView}
-        counts={{
-          pods: overview?.pod_total,
-          abnormalPods: overview?.abnormal_pods.length,
-          deployments: overview?.deployment_total,
-          statefulsets: overview?.statefulset_total,
-          daemonsets: overview?.daemonset_total,
-          nodes: activeCluster.last_node_count || nodesQuery.data?.length,
-          warningEvents: overview?.warning_event_count,
-          auditCount: overview?.recent_change_count,
-        }}
-      />
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-body">
+        <MobileK8sResourceNav activeView={activeView} onSelectView={selectView} />
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-default">
-        <MobileLensResourceNav activeView={activeView} onSelectView={handleSelectView} />
-
-        <header className="flex h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-divider-regular bg-components-panel-bg px-4">
+        <header className="flex h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 bg-background-body px-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <h1 className="truncate text-text-primary title-lg-bold">{VIEW_TITLES[activeView]}</h1>
+            <h1 className="truncate text-text-primary title-xl-bold">{VIEW_TITLES[activeView]}</h1>
             {activeItemCount !== null ? (
               <span className="tabular-nums text-text-tertiary system-xs-regular">
                 {activeItemCount} items
@@ -320,7 +272,7 @@ export default function K8sConsolePage() {
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="w-40 pc:hidden">
+            <div className="w-36 pc:hidden">
               <Select
                 size="small"
                 value={selectedClusterId}
@@ -330,7 +282,7 @@ export default function K8sConsolePage() {
             </div>
 
             {activeView !== 'nodes' ? (
-              <div className="w-40">
+              <div className="w-36 pc:hidden">
                 <Select
                   size="small"
                   value={selectedNamespace}
@@ -380,7 +332,7 @@ export default function K8sConsolePage() {
                 events={eventsQuery.data ?? []}
                 loading={overviewQuery.isLoading}
                 canExec={canExec}
-                onNavigateView={handleSelectView}
+                onNavigateView={selectView}
                 onInspectPod={(pod) => setInspected({ type: 'pod', item: pod })}
               />
             ) : null}

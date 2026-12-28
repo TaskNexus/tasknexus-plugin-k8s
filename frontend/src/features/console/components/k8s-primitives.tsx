@@ -45,7 +45,7 @@ export function ClusterMonogramAvatar({
   active = false,
 }: {
   cluster: K8sCluster
-  size?: 'sm' | 'md'
+  size?: 'xs' | 'sm' | 'md'
   active?: boolean
 }) {
   const gradient = CLUSTER_GRADIENTS[cluster.environment]
@@ -60,9 +60,13 @@ export function ClusterMonogramAvatar({
   return (
     <span
       className={cn(
-        'relative inline-flex shrink-0 items-center justify-center rounded-[10px] bg-gradient-to-br font-bold tracking-tight text-white select-none transition-all',
+        'relative inline-flex shrink-0 items-center justify-center bg-gradient-to-br font-bold tracking-tight text-white select-none transition-all',
         gradient,
-        size === 'sm' ? 'size-7 system-2xs-semibold' : 'size-9 system-xs-semibold',
+        size === 'xs'
+          ? 'size-6 rounded-[6.5px] system-2xs-semibold'
+          : size === 'sm'
+            ? 'size-7 rounded-[8px] system-2xs-semibold'
+            : 'size-9 rounded-[10px] system-xs-semibold',
         !cluster.enabled && 'opacity-60 grayscale',
         active && 'ring-2 ring-state-accent-solid ring-offset-2 ring-offset-background-body',
       )}
@@ -71,7 +75,8 @@ export function ClusterMonogramAvatar({
       <span
         aria-hidden
         className={cn(
-          'absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-background-body',
+          'absolute -bottom-0.5 -right-0.5 rounded-full border-components-panel-bg',
+          size === 'xs' ? 'size-2 border-[1.5px]' : 'size-2.5 border-2',
           statusClass,
         )}
       />
