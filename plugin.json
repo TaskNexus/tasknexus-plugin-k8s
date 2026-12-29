@@ -1,7 +1,7 @@
 {
   "id": "k8s",
   "name": "Kubernetes",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "企业级 Kubernetes 多集群管理、项目命名空间隔离、工作负载与实时排障（SSE 日志 / Web Exec 终端）、CI/CD 工作流原生组件与 AI MCP 运维诊断插件。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-k8s",
@@ -40,150 +40,761 @@
     "k8s.delete": "MAINTAINER",
     "k8s.manage": "OWNER"
   },
+  "permission_groups": [
+    {
+      "key": "k8s",
+      "label_zh": "Kubernetes 集群运维",
+      "label_en": "Kubernetes Operations",
+      "permissions": [
+        {
+          "key": "k8s.view",
+          "default_role": "REPORTER",
+          "label_zh": "查看集群、工作负载、Pod 与事件",
+          "label_en": "View clusters, workloads, pods, and events"
+        },
+        {
+          "key": "k8s.logs",
+          "default_role": "REPORTER",
+          "label_zh": "查看与订阅 Pod 实时日志及 AI 诊断",
+          "label_en": "View and stream pod logs and diagnostics"
+        },
+        {
+          "key": "k8s.exec",
+          "default_role": "MAINTAINER",
+          "label_zh": "进入容器 Web Exec 交互终端",
+          "label_en": "Open container Web Exec terminal"
+        },
+        {
+          "key": "k8s.operate",
+          "default_role": "DEVELOPER",
+          "label_zh": "扩缩容、滚动重启、更新镜像、回滚与运行 Job",
+          "label_en": "Scale, restart, update images, rollback, and run jobs"
+        },
+        {
+          "key": "k8s.apply",
+          "default_role": "MAINTAINER",
+          "label_zh": "在线编辑应用 YAML、修改 ConfigMap 与查看明文 Secret",
+          "label_en": "Apply YAML manifests, edit ConfigMaps, and reveal Secrets"
+        },
+        {
+          "key": "k8s.delete",
+          "default_role": "MAINTAINER",
+          "label_zh": "删除工作负载、Pod 与其他资源",
+          "label_en": "Delete workloads, pods, and resources"
+        },
+        {
+          "key": "k8s.manage",
+          "default_role": "OWNER",
+          "label_zh": "管理集群接入凭据、节点调度与项目命名空间授权",
+          "label_en": "Manage cluster credentials, nodes, and project namespace bindings"
+        }
+      ]
+    }
+  ],
   "services": [
-    "k8s.clusters",
-    "k8s.client"
+    {
+      "name": "k8s.clusters",
+      "methods": [
+        "list_clusters",
+        "get_cluster",
+        "list_accessible_clusters",
+        "list_allowed_namespaces",
+        "assert_access",
+        "find_workloads_using_image",
+        "upsert_image_pull_secret"
+      ]
+    },
+    {
+      "name": "k8s.client",
+      "methods": [
+        "list_namespaces",
+        "ensure_namespace",
+        "delete_namespace",
+        "list_nodes",
+        "get_cluster_overview",
+        "get_cluster_capacity_metrics",
+        "list_workloads",
+        "get_workload_detail",
+        "set_workload_images",
+        "set_image",
+        "scale_workload",
+        "restart_workload",
+        "undo_workload_rollout",
+        "rollback_workload",
+        "wait_workload_ready",
+        "diagnose_workload",
+        "list_pods",
+        "delete_pod",
+        "get_pod_logs",
+        "pod_logs",
+        "iter_pod_log_lines",
+        "run_job",
+        "list_services",
+        "list_ingresses",
+        "list_events",
+        "get_resource_yaml",
+        "describe_resource",
+        "apply_manifest_yaml",
+        "apply_manifest",
+        "delete_manifest_yaml",
+        "delete_resource",
+        "list_custom_objects",
+        "get_custom_object",
+        "apply_custom_object",
+        "delete_custom_object",
+        "has_crd",
+        "proxy_service_request",
+        "find_workloads_using_image",
+        "upsert_image_pull_secret"
+      ]
+    }
   ],
   "api_mounts": [
     "/api/k8s",
     "/api/stream/k8s",
     "/api/projects/*/k8s"
   ],
+  "ws_mounts": [
+    "/ws/k8s"
+  ],
+  "param_control_types": [
+    {
+      "key": "k8s_cluster",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": false,
+      "label_zh": "Kubernetes 集群",
+      "label_en": "Kubernetes Cluster"
+    },
+    {
+      "key": "k8s_namespace",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": false,
+      "label_zh": "Kubernetes 命名空间",
+      "label_en": "Kubernetes Namespace"
+    },
+    {
+      "key": "k8s_workload",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": false,
+      "label_zh": "Kubernetes 工作负载",
+      "label_en": "Kubernetes Workload"
+    }
+  ],
+  "cleanup_providers": [
+    {
+      "key": "audit_logs",
+      "name_zh": "Kubernetes 操作审计日志",
+      "name_en": "Kubernetes Audit Logs",
+      "description_zh": "清理超过保留天数的集群变更、扩缩容、YAML 应用与终端操作审计日志。",
+      "description_en": "Delete Kubernetes cluster operation audit logs past retention.",
+      "default_enabled": true,
+      "default_retention_days": 90,
+      "min_retention_days": 7,
+      "max_retention_days": 3650,
+      "supports_keep_min": false,
+      "default_keep_min": 0,
+      "min_keep_min": 0,
+      "max_keep_min": 10000,
+      "guard_note_zh": "仅清理历史审计日志，不影响集群凭据、命名空间授权与线上工作负载。",
+      "guard_note_en": "Only deletes historical audit logs; clusters and workloads remain untouched."
+    }
+  ],
   "components": [
     {
       "code": "k8s_set_image",
-      "name": "更新容器镜像",
-      "category": "DevOps",
-      "version": "0.8.4",
-      "description": "对工作负载执行 Strategic Merge 镜像更新"
+      "name": "K8s 更新工作负载镜像",
+      "category": "Kubernetes",
+      "version": "0.8.5",
+      "description": "更新 Deployment/StatefulSet/DaemonSet 指定容器镜像，支持等待 Rollout 就绪与超时自动回滚。",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "workload_name",
+          "container",
+          "image"
+        ],
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Kubernetes Namespace"
+          },
+          "workload_kind": {
+            "type": "string",
+            "default": "Deployment",
+            "description": "Deployment / StatefulSet / DaemonSet"
+          },
+          "workload_name": {
+            "type": "string",
+            "description": "工作负载名称，支持 deployment/name 格式"
+          },
+          "container": {
+            "type": "string",
+            "description": "容器名称"
+          },
+          "image": {
+            "type": "string",
+            "description": "完整镜像地址含 Tag 或 Digest"
+          },
+          "wait_ready": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否等待 Rollout 就绪"
+          },
+          "wait_timeout": {
+            "type": "integer",
+            "default": 300,
+            "description": "等待就绪超时时间（秒）"
+          },
+          "rollback_on_failure": {
+            "type": "boolean",
+            "default": false,
+            "description": "超时失败时是否自动回滚"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "previous_image": {
+            "type": "string",
+            "description": "更新前镜像"
+          },
+          "updated_image": {
+            "type": "string",
+            "description": "更新后镜像"
+          },
+          "revision": {
+            "type": "string",
+            "description": "Rollout Revision"
+          },
+          "ready_replicas": {
+            "type": "integer",
+            "description": "就绪副本数"
+          }
+        }
+      }
     },
     {
       "code": "k8s_rollout",
-      "name": "工作负载滚动更新",
-      "category": "DevOps",
-      "version": "0.8.4",
-      "description": "执行工作负载重启、回滚或扩缩容"
+      "name": "K8s 工作负载发布控制",
+      "category": "Kubernetes",
+      "version": "0.8.5",
+      "description": "对 Kubernetes 工作负载执行滚动重启、历史版本回滚或副本数扩缩容。",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "workload_name"
+        ],
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Kubernetes Namespace"
+          },
+          "workload_kind": {
+            "type": "string",
+            "default": "Deployment",
+            "description": "Deployment / StatefulSet / DaemonSet"
+          },
+          "workload_name": {
+            "type": "string",
+            "description": "工作负载名称"
+          },
+          "action": {
+            "type": "string",
+            "default": "restart",
+            "description": "restart / undo / scale"
+          },
+          "replicas": {
+            "type": "integer",
+            "description": "action=scale 时的目标副本数"
+          },
+          "revision": {
+            "type": "integer",
+            "description": "action=undo 时可选指定 Revision"
+          },
+          "wait_ready": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否等待操作就绪"
+          },
+          "wait_timeout": {
+            "type": "integer",
+            "default": 300,
+            "description": "等待超时时间（秒）"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "result_summary": {
+            "type": "string",
+            "description": "执行摘要"
+          }
+        }
+      }
     },
     {
       "code": "k8s_run_job",
-      "name": "运行一次性 Job",
-      "category": "DevOps",
-      "version": "0.8.4",
-      "description": "提交 Kubernetes Job 并等待完成"
+      "name": "K8s 运行一次性 Job",
+      "category": "Kubernetes",
+      "version": "0.8.5",
+      "description": "从现有 Deployment 模板派生或使用自定义 YAML 运行一次性 Job（如数据库迁移），支持 Annotation 指纹幂等跳过与日志收集。",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "cluster"
+        ],
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Kubernetes Namespace"
+          },
+          "job_name": {
+            "type": "string",
+            "default": "tasknexus-job",
+            "description": "Job 名称前缀"
+          },
+          "run_mode": {
+            "type": "string",
+            "default": "auto",
+            "description": "auto / force / skip"
+          },
+          "source_deployment": {
+            "type": "string",
+            "description": "从现有 Deployment 派生 Job（可选）"
+          },
+          "source_container": {
+            "type": "string",
+            "description": "源 Deployment 容器名称"
+          },
+          "image": {
+            "type": "string",
+            "description": "覆盖镜像地址"
+          },
+          "args": {
+            "type": "string",
+            "description": "容器 args（空格分隔或 JSON 数组）"
+          },
+          "watch_hash": {
+            "type": "string",
+            "description": "变更指纹 SHA256，与 Annotation 一致时 auto 模式跳过"
+          },
+          "state_annotation": {
+            "type": "string",
+            "description": "记录指纹的 Deployment Annotation 键"
+          },
+          "manifest_yaml": {
+            "type": "string",
+            "description": "可选自定义 batch/v1 Job YAML"
+          },
+          "backoff_limit": {
+            "type": "integer",
+            "default": 1,
+            "description": "backoffLimit"
+          },
+          "ttl_seconds_after_finished": {
+            "type": "integer",
+            "default": 3600,
+            "description": "ttlSecondsAfterFinished"
+          },
+          "wait_timeout": {
+            "type": "integer",
+            "default": 300,
+            "description": "等待完成超时（秒）"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "succeeded / skipped"
+          },
+          "job_name": {
+            "type": "string",
+            "description": "创建的 Job 名称"
+          },
+          "watch_hash": {
+            "type": "string",
+            "description": "本次记录的指纹哈希"
+          },
+          "logs": {
+            "type": "string",
+            "description": "Job Pod 日志输出"
+          }
+        }
+      }
     },
     {
       "code": "k8s_apply_manifest",
-      "name": "应用 YAML 清单",
-      "category": "DevOps",
-      "version": "0.8.4",
-      "description": "向目标集群声明式应用 YAML 资源"
+      "name": "K8s 应用 YAML 清单",
+      "category": "Kubernetes",
+      "version": "0.8.5",
+      "description": "应用多文档 Kubernetes YAML 清单，支持 Server-Side Dry-Run 预检与 YAML Diff 输出。",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "manifest_yaml"
+        ],
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "清单未声明 namespace 时的默认命名空间"
+          },
+          "manifest_yaml": {
+            "type": "string",
+            "description": "支持多文档 Kubernetes YAML"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false,
+            "description": "仅执行 Server-Side Dry-Run 不落盘变更"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "applied_resources": {
+            "type": "string",
+            "description": "JSON 格式变更资源摘要"
+          },
+          "diff": {
+            "type": "string",
+            "description": "Unified YAML Diff"
+          }
+        }
+      }
     },
     {
       "code": "k8s_wait_ready",
-      "name": "等待工作负载就绪",
-      "category": "DevOps",
-      "version": "0.8.4",
-      "description": "等待目标工作负载副本全部 Ready"
+      "name": "K8s 等待工作负载就绪",
+      "category": "Kubernetes",
+      "version": "0.8.5",
+      "description": "轮询等待目标工作负载全部副本达到就绪状态，作为发布后的健康检查门禁。",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "workload_name"
+        ],
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Kubernetes Namespace"
+          },
+          "workload_kind": {
+            "type": "string",
+            "default": "Deployment",
+            "description": "Deployment / StatefulSet / DaemonSet"
+          },
+          "workload_name": {
+            "type": "string",
+            "description": "工作负载名称"
+          },
+          "wait_timeout": {
+            "type": "integer",
+            "default": 300,
+            "description": "最大等待秒数"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "ready_replicas": {
+            "type": "integer",
+            "description": "就绪副本数"
+          },
+          "desired_replicas": {
+            "type": "integer",
+            "description": "期望副本数"
+          }
+        }
+      }
     }
   ],
   "mcp_tools": [
     {
       "name": "k8s_list_clusters",
-      "description": "列出已配置的 Kubernetes 集群",
+      "description": "列出当前已启用且可见的 Kubernetes 集群及环境标识。",
       "input_schema": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        }
       }
     },
     {
       "name": "k8s_list_namespaces",
-      "description": "列出集群命名空间",
+      "description": "列出指定 Kubernetes 集群下当前用户/项目有权限访问的命名空间。",
       "input_schema": {
         "type": "object",
-        "required": [
-          "cluster"
-        ]
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID，留空使用默认集群"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        }
       }
     },
     {
       "name": "k8s_list_workloads",
-      "description": "列出命名空间内工作负载",
+      "description": "列出指定集群与命名空间下的 Deployment / StatefulSet / DaemonSet 状态与镜像。",
       "input_schema": {
         "type": "object",
-        "required": [
-          "cluster",
-          "namespace"
-        ]
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "命名空间"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Deployment / StatefulSet / DaemonSet"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        }
       }
     },
     {
       "name": "k8s_list_pods",
-      "description": "列出命名空间内 Pod 状态",
+      "description": "列出指定命名空间下的 Pod 状态、重启次数、节点及容器退出原因。",
       "input_schema": {
         "type": "object",
-        "required": [
-          "cluster",
-          "namespace"
-        ]
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "命名空间"
+          },
+          "label_selector": {
+            "type": "string",
+            "description": "可选标签选择器"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        }
       }
     },
     {
       "name": "k8s_get_pod_logs",
-      "description": "获取 Pod 容器日志",
+      "description": "读取指定 Pod 容器的日志（支持 previous 查看上一次崩溃实例日志）。",
       "input_schema": {
         "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "命名空间"
+          },
+          "pod_name": {
+            "type": "string",
+            "description": "Pod 名称"
+          },
+          "container": {
+            "type": "string",
+            "description": "可选容器名称"
+          },
+          "tail_lines": {
+            "type": "integer",
+            "description": "读取尾部行数，默认 120"
+          },
+          "previous": {
+            "type": "boolean",
+            "description": "是否读取上一次崩溃容器日志"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        },
         "required": [
-          "cluster",
-          "namespace",
-          "pod"
+          "pod_name"
         ]
       }
     },
     {
       "name": "k8s_describe_resource",
-      "description": "查询指定资源详情",
+      "description": "获取指定 Kubernetes 资源的精简 YAML 定义及关联事件列表。",
       "input_schema": {
         "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "命名空间"
+          },
+          "kind": {
+            "type": "string",
+            "description": "资源类型（Deployment/Pod/Service/ConfigMap 等）"
+          },
+          "name": {
+            "type": "string",
+            "description": "资源名称"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        },
         "required": [
-          "cluster",
-          "namespace",
-          "kind",
           "name"
         ]
       }
     },
     {
       "name": "k8s_diagnose_workload",
-      "description": "诊断异常工作负载与 Pod 重启原因",
+      "description": "一键聚合工作负载副本状态、异常 Pod（OOMKilled/CrashLoopBackOff/ImagePullBackOff）、Warning Events、错误日志尾部与修复建议。",
       "input_schema": {
         "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "命名空间"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Deployment / StatefulSet / DaemonSet"
+          },
+          "name": {
+            "type": "string",
+            "description": "工作负载名称"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        },
         "required": [
-          "cluster",
-          "namespace",
-          "workload"
+          "name"
         ]
       }
     },
     {
       "name": "k8s_rollout_restart",
-      "description": "触发工作负载滚动重启",
+      "description": "触发工作负载滚动重启（受集群与项目 allow_ai_write 安全策略与 RBAC 门控）。",
       "input_schema": {
         "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "命名空间"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Deployment / StatefulSet / DaemonSet"
+          },
+          "name": {
+            "type": "string",
+            "description": "工作负载名称"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        },
         "required": [
-          "cluster",
-          "namespace",
-          "workload"
+          "name"
         ]
       }
     },
     {
       "name": "k8s_scale_workload",
-      "description": "调整工作负载副本数",
+      "description": "调整 Deployment/StatefulSet 副本数（受集群与项目 allow_ai_write 安全策略与 RBAC 门控）。",
       "input_schema": {
         "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "description": "集群 slug 或 ID"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "命名空间"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Deployment / StatefulSet"
+          },
+          "name": {
+            "type": "string",
+            "description": "工作负载名称"
+          },
+          "replicas": {
+            "type": "integer",
+            "description": "目标副本数"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "可选项目 ID"
+          }
+        },
         "required": [
-          "cluster",
-          "namespace",
-          "workload",
+          "name",
           "replicas"
         ]
       }

@@ -1,26 +1,70 @@
+pub mod auth;
+pub mod cleanup;
+pub mod components;
+pub mod gitlab_sync;
+pub mod k8s_client;
+pub mod kubeconfig;
+pub mod mcp;
+pub mod services;
+pub mod ws_exec;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, patch, post},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
+use tokio::sync::mpsc;
 use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 use uuid::Uuid;
+
+use crate::auth::{
+    AuthenticatedCaller, assert_namespace_allowed, assert_production_confirmation,
+    authenticate_request, filter_allowed_namespaces, parse_optional_project_id,
+    require_k8s_permission, resolve_effective_namespace, verify_internal_token,
+    verify_project_exists,
+};
+use crate::cleanup::{internal_cleanup_preview, internal_cleanup_providers, internal_cleanup_run};
+use crate::components::{internal_execute_component, parse_component_string_list};
+use crate::gitlab_sync::sync_gitlab_source;
+use crate::k8s_client::{
+    K8sConnection, RunJobOptions, apply_manifest_yaml, cordon_node, delete_pod as k8s_delete_pod,
+    delete_resource, diagnose_workload as k8s_diagnose_workload, get_cluster_overview,
+    get_pod_logs as k8s_get_pod_logs, get_resource_yaml, get_workload_detail,
+    list_configmaps, list_cronjobs, list_events as k8s_list_events, list_ingresses,
+    list_jobs as k8s_list_jobs, list_namespaces as k8s_list_namespaces, list_nodes as k8s_list_nodes,
+    list_pods as k8s_list_pods, list_secrets, list_services, list_workloads as k8s_list_workloads,
+    parse_yaml_documents, restart_workload as k8s_restart_workload, run_job,
+    scale_workload as k8s_scale_workload, set_workload_images, test_cluster_connection,
+    trigger_cronjob as k8s_trigger_cronjob, undo_workload_rollout, update_configmap,
+};
+pub use crate::kubeconfig::{
+    ResolvedK8sEndpoint, ensure_rustls_crypto_provider, extract_kubeconfig_metadata,
+    resolve_kubeconfig_endpoint,
+};
+use crate::mcp::internal_call_mcp;
+use crate::services::internal_call_service;
+use crate::ws_exec::ws_pod_exec;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
@@ -71,7 +115,7 @@ pub struct K8sClusterRow {
 }
 
 impl K8sClusterRow {
-    fn from_pg_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+    pub fn from_pg_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
             id: row.try_get("id")?,
             name: row.try_get("name")?,
@@ -138,22 +182,27 @@ impl K8sClusterRow {
     }
 }
 
-struct K8sConnection {
-    client: reqwest::Client,
-    api_server: String,
-    bearer_token: Option<String>,
-    basic_auth: Option<(String, String)>,
-}
-
 pub struct K8sPluginState {
     pub pool: PgPool,
     pub host_url: String,
     pub internal_token: String,
+    pub jwt_secret: String,
     pub http_client: reqwest::Client,
 }
 
 impl K8sPluginState {
     pub fn new(pool: PgPool, host_url: String, internal_token: String) -> Self {
+        let jwt_secret = std::env::var("JWT_SECRET").unwrap_or_default();
+        Self::with_jwt_secret(pool, host_url, internal_token, jwt_secret)
+    }
+
+    pub fn with_jwt_secret(
+        pool: PgPool,
+        host_url: String,
+        internal_token: String,
+        jwt_secret: String,
+    ) -> Self {
+        ensure_rustls_crypto_provider();
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -162,11 +211,12 @@ impl K8sPluginState {
             pool,
             host_url: host_url.trim_end_matches('/').to_string(),
             internal_token,
+            jwt_secret,
             http_client,
         }
     }
 
-    async fn encrypt_secret(&self, plaintext: &str) -> Result<String, (StatusCode, String)> {
+    pub async fn encrypt_secret(&self, plaintext: &str) -> Result<String, (StatusCode, String)> {
         if plaintext.is_empty() {
             return Ok(String::new());
         }
@@ -215,7 +265,7 @@ impl K8sPluginState {
             })
     }
 
-    async fn decrypt_secret(&self, ciphertext: &str) -> Result<String, (StatusCode, String)> {
+    pub async fn decrypt_secret(&self, ciphertext: &str) -> Result<String, (StatusCode, String)> {
         if ciphertext.is_empty() {
             return Ok(String::new());
         }
@@ -264,12 +314,13 @@ impl K8sPluginState {
             })
     }
 
-    async fn record_audit(
+    pub async fn record_audit(
         &self,
         cluster: Option<&K8sClusterRow>,
         project_id: Option<i64>,
         operator_id: Option<i64>,
         source: &str,
+        task_id: Option<i64>,
         namespace: &str,
         resource_kind: &str,
         resource_name: &str,
@@ -283,349 +334,150 @@ impl K8sPluginState {
         let cluster_id = cluster.map(|item| item.id);
         let cluster_slug = cluster.map(|item| item.slug.as_str()).unwrap_or("");
         let truncated_summary: String = summary.chars().take(512).collect();
-        let truncated_error: String = error_message.chars().take(2000).collect();
+        let truncated_before: String = before_snapshot.chars().take(65536).collect();
+        let truncated_after: String = after_snapshot.chars().take(65536).collect();
+        let truncated_error: String = error_message.chars().take(4096).collect();
+        let task_id_i32 = task_id.and_then(|value| i32::try_from(value).ok());
         let _ = sqlx::query(
             "INSERT INTO public.k8s_k8sauditlog
              (cluster_id, cluster_slug, project_id, operator_id, source, task_id,
               namespace, resource_kind, resource_name, action, summary, before_snapshot,
               after_snapshot, succeeded, error_message, created_at)
-             VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())",
         )
         .bind(cluster_id)
         .bind(cluster_slug)
         .bind(project_id)
         .bind(operator_id)
         .bind(source)
+        .bind(task_id_i32)
         .bind(namespace)
         .bind(resource_kind)
         .bind(resource_name)
         .bind(action)
         .bind(&truncated_summary)
-        .bind(before_snapshot)
-        .bind(after_snapshot)
+        .bind(&truncated_before)
+        .bind(&truncated_after)
         .bind(succeeded)
         .bind(&truncated_error)
         .execute(&self.pool)
         .await;
     }
 
-    async fn build_k8s_connection(
+    pub async fn resolve_k8s_endpoint(
         &self,
         cluster: &K8sClusterRow,
-    ) -> Result<K8sConnection, (StatusCode, String)> {
-        let mut api_server = cluster.api_server.trim().trim_end_matches('/').to_string();
-        let mut bearer_token: Option<String> = None;
-        let mut basic_auth: Option<(String, String)> = None;
-        let mut ca_pem: Option<Vec<u8>> = None;
-        let mut identity_pem: Option<Vec<u8>> = None;
-        let mut verify_ssl = cluster.verify_ssl;
-
-        if cluster.auth_type == "kubeconfig" && !cluster.encrypted_kubeconfig.is_empty() {
-            let kubeconfig_text = self.decrypt_secret(&cluster.encrypted_kubeconfig).await?;
-            let parsed: Value = serde_yaml::from_str(&kubeconfig_text).map_err(|error| {
-                (
+    ) -> Result<ResolvedK8sEndpoint, (StatusCode, String)> {
+        if cluster.auth_type == "kubeconfig" {
+            if cluster.encrypted_kubeconfig.trim().is_empty() {
+                return Err((
                     StatusCode::BAD_REQUEST,
-                    format!("解析集群 Kubeconfig 失败：{error}"),
-                )
-            })?;
-            let target_context = if !cluster.kube_context.trim().is_empty() {
-                cluster.kube_context.trim().to_string()
+                    "集群未配置 Kubeconfig 凭据。".to_string(),
+                ));
+            }
+            let kubeconfig_text = self.decrypt_secret(&cluster.encrypted_kubeconfig).await?;
+            return resolve_kubeconfig_endpoint(
+                &kubeconfig_text,
+                &cluster.kube_context,
+                &cluster.api_server,
+                cluster.verify_ssl,
+            );
+        }
+
+        if cluster.auth_type == "in_cluster" {
+            let api_server = if !cluster.api_server.trim().is_empty() {
+                cluster.api_server.trim().trim_end_matches('/').to_string()
             } else {
-                parsed
-                    .get("current-context")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let contexts = parsed
-                .get("contexts")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let chosen_context = contexts
-                .iter()
-                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(target_context.as_str()))
-                .or_else(|| contexts.first());
-            let cluster_ref = chosen_context
-                .and_then(|entry| entry.pointer("/context/cluster").and_then(Value::as_str))
-                .unwrap_or("");
-            let user_ref = chosen_context
-                .and_then(|entry| entry.pointer("/context/user").and_then(Value::as_str))
-                .unwrap_or("");
-            if let Some(cluster_entry) = parsed
-                .get("clusters")
-                .and_then(Value::as_array)
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .find(|item| item.get("name").and_then(Value::as_str) == Some(cluster_ref))
-                        .or_else(|| items.first())
-                })
-            {
-                if let Some(server) = cluster_entry.pointer("/cluster/server").and_then(Value::as_str) {
-                    if !server.trim().is_empty() {
-                        api_server = server.trim().trim_end_matches('/').to_string();
-                    }
-                }
-                if cluster_entry
-                    .pointer("/cluster/insecure-skip-tls-verify")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    verify_ssl = false;
-                }
-                if let Some(ca_b64) = cluster_entry
-                    .pointer("/cluster/certificate-authority-data")
-                    .and_then(Value::as_str)
-                {
-                    if let Ok(decoded) = STANDARD.decode(ca_b64.trim()) {
-                        ca_pem = Some(decoded);
-                    }
-                }
-            }
-            if let Some(user_entry) = parsed
-                .get("users")
-                .and_then(Value::as_array)
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .find(|item| item.get("name").and_then(Value::as_str) == Some(user_ref))
-                        .or_else(|| items.first())
-                })
-            {
-                if let Some(token) = user_entry.pointer("/user/token").and_then(Value::as_str) {
-                    if !token.trim().is_empty() {
-                        bearer_token = Some(token.trim().to_string());
-                    }
-                }
-                if let (Some(cert_b64), Some(key_b64)) = (
-                    user_entry
-                        .pointer("/user/client-certificate-data")
-                        .and_then(Value::as_str),
-                    user_entry
-                        .pointer("/user/client-key-data")
-                        .and_then(Value::as_str),
-                ) {
-                    if let (Ok(cert_bytes), Ok(key_bytes)) = (
-                        STANDARD.decode(cert_b64.trim()),
-                        STANDARD.decode(key_b64.trim()),
-                    ) {
-                        let mut combined = Vec::with_capacity(cert_bytes.len() + key_bytes.len() + 2);
-                        combined.extend_from_slice(&cert_bytes);
-                        combined.push(b'\n');
-                        combined.extend_from_slice(&key_bytes);
-                        identity_pem = Some(combined);
-                    }
-                }
-                if let (Some(username), Some(password)) = (
-                    user_entry.pointer("/user/username").and_then(Value::as_str),
-                    user_entry.pointer("/user/password").and_then(Value::as_str),
-                ) {
-                    if !username.is_empty() {
-                        basic_auth = Some((username.to_string(), password.to_string()));
-                    }
-                }
-            }
-        } else if cluster.auth_type == "in_cluster" {
-            if api_server.is_empty() {
                 let host = std::env::var("KUBERNETES_SERVICE_HOST")
                     .unwrap_or_else(|_| "kubernetes.default.svc".to_string());
                 let port = std::env::var("KUBERNETES_SERVICE_PORT")
                     .unwrap_or_else(|_| "443".to_string());
-                api_server = format!("https://{host}:{port}");
-            }
-            if let Ok(token) =
-                std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/token")
-            {
-                bearer_token = Some(token.trim().to_string());
-            }
-            if let Ok(ca_bytes) =
-                std::fs::read("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
-            {
-                ca_pem = Some(ca_bytes);
-            }
-        } else {
-            if !cluster.encrypted_token.is_empty() {
-                let token = self.decrypt_secret(&cluster.encrypted_token).await?;
-                if !token.trim().is_empty() {
-                    bearer_token = Some(token.trim().to_string());
-                }
-            }
-            if !cluster.encrypted_ca_cert.is_empty() {
-                let ca_text = self.decrypt_secret(&cluster.encrypted_ca_cert).await?;
-                if !ca_text.trim().is_empty() {
-                    ca_pem = Some(ca_text.into_bytes());
-                }
-            }
-        }
-
-        if api_server.is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "集群缺少有效的 API Server 地址。".to_string(),
-            ));
-        }
-
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .danger_accept_invalid_certs(!verify_ssl);
-        if verify_ssl {
-            if let Some(ca_bytes) = ca_pem {
-                if let Ok(cert) = reqwest::Certificate::from_pem(&ca_bytes) {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
-        }
-        if let Some(pem_bytes) = identity_pem {
-            let identity = reqwest::Identity::from_pem(&pem_bytes).map_err(|error| {
+                format!("https://{host}:{port}")
+            };
+            let token = std::fs::read_to_string(
+                "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            )
+            .map_err(|error| {
                 (
                     StatusCode::BAD_REQUEST,
-                    format!("加载 Kubeconfig 客户端证书失败：{error}"),
+                    format!("加载 In-Cluster 服务账号令牌失败：{error}"),
                 )
-            })?;
-            builder = builder.identity(identity);
+            })?
+            .trim()
+            .to_string();
+            let ca_bytes = std::fs::read("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+                .map_err(|error| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("加载 In-Cluster CA 证书失败：{error}"),
+                    )
+                })?;
+            return Ok(ResolvedK8sEndpoint {
+                api_server,
+                bearer_token: Some(token),
+                basic_auth: None,
+                ca_pem: Some(ca_bytes),
+                client_cert_pem: None,
+                client_key_pem: None,
+                verify_ssl: cluster.verify_ssl,
+            });
         }
-        let client = builder.build().map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("构建 Kubernetes HTTP 客户端失败：{error}"),
-            )
-        })?;
-        Ok(K8sConnection {
-            client,
-            api_server,
-            bearer_token,
-            basic_auth,
-        })
-    }
-}
 
-impl K8sConnection {
-    fn apply_auth(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(token) = &self.bearer_token {
-            request = request.bearer_auth(token);
-        } else if let Some((username, password)) = &self.basic_auth {
-            request = request.basic_auth(username, Some(password));
-        }
-        request
-    }
-
-    async fn get_json(&self, path: &str) -> Result<Value, (StatusCode, String)> {
-        let url = format!("{}{path}", self.api_server);
-        let response = self
-            .apply_auth(self.client.get(&url))
-            .send()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, format!("请求 Kubernetes API 失败：{error}")))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err((
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    StatusCode::NOT_FOUND
+        if cluster.auth_type == "token" {
+            let api_server = cluster.api_server.trim().trim_end_matches('/').to_string();
+            let token = if !cluster.encrypted_token.is_empty() {
+                self.decrypt_secret(&cluster.encrypted_token)
+                    .await?
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            if api_server.is_empty() || token.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Token 接入模式必须同时配置 API Server 地址与 Bearer Token。".to_string(),
+                ));
+            }
+            let ca_pem = if !cluster.encrypted_ca_cert.is_empty() {
+                let ca_text = self.decrypt_secret(&cluster.encrypted_ca_cert).await?;
+                if ca_text.trim().is_empty() {
+                    None
                 } else {
-                    StatusCode::BAD_GATEWAY
-                },
-                format!("Kubernetes API 返回异常状态（HTTP {status}）：{text}"),
-            ));
+                    Some(ca_text.into_bytes())
+                }
+            } else {
+                None
+            };
+            return Ok(ResolvedK8sEndpoint {
+                api_server,
+                bearer_token: Some(token),
+                basic_auth: None,
+                ca_pem,
+                client_cert_pem: None,
+                client_key_pem: None,
+                verify_ssl: cluster.verify_ssl,
+            });
         }
-        response
-            .json::<Value>()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, format!("解析 Kubernetes 响应失败：{error}")))
+
+        Err((
+            StatusCode::BAD_REQUEST,
+            format!("不支持的集群认证模式：{}", cluster.auth_type),
+        ))
     }
 
-    async fn get_text(&self, path: &str) -> Result<String, (StatusCode, String)> {
-        let url = format!("{}{path}", self.api_server);
-        let response = self
-            .apply_auth(self.client.get(&url))
-            .send()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, format!("请求 Kubernetes API 失败：{error}")))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("Kubernetes API 返回异常状态（HTTP {status}）：{text}"),
-            ));
-        }
-        response
-            .text()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, format!("读取 Kubernetes 文本响应失败：{error}")))
-    }
-
-    async fn patch_json(
+    pub async fn build_k8s_connection(
         &self,
-        path: &str,
-        content_type: &str,
-        patch_body: &Value,
-    ) -> Result<Value, (StatusCode, String)> {
-        let url = format!("{}{path}", self.api_server);
-        let response = self
-            .apply_auth(
-                self.client
-                    .patch(&url)
-                    .header("Content-Type", content_type)
-                    .json(patch_body),
-            )
-            .send()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, format!("提交 Kubernetes 补丁失败：{error}")))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("Kubernetes API 拒绝补丁操作（HTTP {status}）：{text}"),
-            ));
-        }
-        response
-            .json::<Value>()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, format!("解析补丁响应失败：{error}")))
-    }
-
-    async fn delete_json(&self, path: &str) -> Result<Value, (StatusCode, String)> {
-        let url = format!("{}{path}", self.api_server);
-        let response = self
-            .apply_auth(self.client.delete(&url))
-            .send()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, format!("删除 Kubernetes 资源失败：{error}")))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("Kubernetes API 拒绝删除操作（HTTP {status}）：{text}"),
-            ));
-        }
-        Ok(response.json::<Value>().await.unwrap_or_else(|_| json!({ "deleted": true })))
+        cluster: &K8sClusterRow,
+    ) -> Result<K8sConnection, (StatusCode, String)> {
+        let endpoint = self.resolve_k8s_endpoint(cluster).await?;
+        K8sConnection::from_endpoint(endpoint)
     }
 }
 
-fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+pub fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     let text = message.into();
     (status, Json(json!({ "detail": text, "error": text }))).into_response()
-}
-
-fn caller_user_id(headers: &HeaderMap) -> Option<i64> {
-    headers
-        .get("x-tasknexus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<i64>().ok())
-}
-
-fn is_platform_owner(headers: &HeaderMap) -> bool {
-    let role = headers
-        .get("x-tasknexus-role")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
-    matches!(role.as_str(), "OWNER" | "SUPER_ADMIN")
 }
 
 fn format_user_display_name(first_name: &str, username: &str, empty_label: &str) -> String {
@@ -760,420 +612,38 @@ pub fn assess_pod_health(
 }
 
 pub fn parse_kubeconfig_yaml(kubeconfig_yaml: &str) -> Result<Value, String> {
-    let parsed: Value = serde_yaml::from_str(kubeconfig_yaml)
-        .map_err(|error| format!("解析 Kubeconfig YAML 失败：{error}"))?;
-    let current_context = parsed
-        .get("current-context")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let contexts: Vec<Value> = parsed
-        .get("contexts")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|context_item| {
-                    let name = context_item.get("name").and_then(Value::as_str).unwrap_or("");
-                    let cluster_name = context_item
-                        .pointer("/context/cluster")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let namespace = context_item
-                        .pointer("/context/namespace")
-                        .and_then(Value::as_str)
-                        .unwrap_or("default");
-                    let server = parsed
-                        .get("clusters")
-                        .and_then(Value::as_array)
-                        .and_then(|clusters| {
-                            clusters.iter().find(|cluster| {
-                                cluster.get("name").and_then(Value::as_str) == Some(cluster_name)
-                            })
-                        })
-                        .and_then(|cluster| {
-                            cluster.pointer("/cluster/server").and_then(Value::as_str)
-                        })
-                        .unwrap_or("");
-                    json!({
-                        "name": name,
-                        "cluster": cluster_name,
-                        "namespace": namespace,
-                        "api_server": server
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let default_api_server = contexts
-        .iter()
-        .find(|item| item.get("name").and_then(Value::as_str) == Some(current_context.as_str()))
-        .or_else(|| contexts.first())
-        .and_then(|item| item.get("api_server").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    Ok(json!({
-        "current_context": current_context,
-        "api_server": default_api_server,
-        "contexts": contexts
-    }))
+    extract_kubeconfig_metadata(kubeconfig_yaml).map(|metadata| metadata.to_json())
 }
 
-fn serialize_pod(pod: &Value) -> Value {
-    let name = pod.pointer("/metadata/name").and_then(Value::as_str).unwrap_or("");
-    let namespace = pod.pointer("/metadata/namespace").and_then(Value::as_str).unwrap_or("");
-    let created_at = pod
-        .pointer("/metadata/creationTimestamp")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let labels = pod
-        .pointer("/metadata/labels")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let node_name = pod.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or("");
-    let pod_ip = pod.pointer("/status/podIP").and_then(Value::as_str).unwrap_or("");
-    let phase = pod.pointer("/status/phase").and_then(Value::as_str).unwrap_or("Unknown");
-    let mut reason = pod.pointer("/status/reason").and_then(Value::as_str).unwrap_or("").to_string();
-    let spec_containers = pod
-        .pointer("/spec/containers")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let container_statuses = pod
-        .pointer("/status/containerStatuses")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let init_containers: Vec<String> = pod
-        .pointer("/spec/initContainers")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let init_ready_count = pod
-        .pointer("/status/initContainerStatuses")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|item| item.get("ready").and_then(Value::as_bool) == Some(true))
-                .count()
-        })
-        .unwrap_or(0);
-    let ready_count = container_statuses
-        .iter()
-        .filter(|item| item.get("ready").and_then(Value::as_bool) == Some(true))
-        .count();
-    let total_count = spec_containers.len();
-    let restarts: i64 = container_statuses
-        .iter()
-        .map(|item| item.get("restartCount").and_then(Value::as_i64).unwrap_or(0))
-        .sum();
-    let mut containers_info = Vec::with_capacity(spec_containers.len());
-    let mut last_termination = Value::Null;
-    for container in &spec_containers {
-        let container_name = container.get("name").and_then(Value::as_str).unwrap_or("");
-        let container_image = container.get("image").and_then(Value::as_str).unwrap_or("");
-        let status_item = container_statuses
-            .iter()
-            .find(|item| item.get("name").and_then(Value::as_str) == Some(container_name));
-        let mut state_name = "Unknown";
-        let mut state_reason = String::new();
-        let mut exit_code: Option<i64> = None;
-        if let Some(status_obj) = status_item {
-            if status_obj.pointer("/state/running").is_some() {
-                state_name = "Running";
-            } else if let Some(waiting) = status_obj.pointer("/state/waiting") {
-                state_name = "Waiting";
-                state_reason = waiting
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if !state_reason.is_empty() && reason.is_empty() {
-                    reason = state_reason.clone();
-                }
-            } else if let Some(terminated) = status_obj.pointer("/state/terminated") {
-                state_name = "Terminated";
-                state_reason = terminated
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                exit_code = terminated.get("exitCode").and_then(Value::as_i64);
-                if !state_reason.is_empty() && reason.is_empty() {
-                    reason = state_reason.clone();
-                }
-            }
-            if let Some(last_term) = status_obj.pointer("/lastState/terminated") {
-                last_termination = json!({
-                    "container": container_name,
-                    "reason": last_term.get("reason").and_then(Value::as_str).unwrap_or(""),
-                    "exit_code": last_term.get("exitCode").and_then(Value::as_i64),
-                    "finished_at": last_term.get("finishedAt").and_then(Value::as_str).unwrap_or("")
-                });
-            }
-        }
-        containers_info.push(json!({
-            "name": container_name,
-            "image": container_image,
-            "ready": status_item.and_then(|s| s.get("ready").and_then(Value::as_bool)).unwrap_or(false),
-            "restart_count": status_item.and_then(|s| s.get("restartCount").and_then(Value::as_i64)).unwrap_or(0),
-            "state": state_name,
-            "reason": state_reason,
-            "exit_code": exit_code,
-            "cpu_request": container.pointer("/resources/requests/cpu").and_then(Value::as_str).unwrap_or(""),
-            "memory_request": container.pointer("/resources/requests/memory").and_then(Value::as_str).unwrap_or(""),
-            "cpu_limit": container.pointer("/resources/limits/cpu").and_then(Value::as_str).unwrap_or(""),
-            "memory_limit": container.pointer("/resources/limits/memory").and_then(Value::as_str).unwrap_or("")
-        }));
-    }
-    let display_status = if reason.is_empty() { phase } else { reason.as_str() };
-    let healthy = phase == "Running" && ready_count == total_count && reason.is_empty();
-    let conditions: Vec<Value> = pod
-        .pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|condition| {
-                    json!({
-                        "type": condition.get("type").and_then(Value::as_str).unwrap_or(""),
-                        "status": condition.get("status").and_then(Value::as_str).unwrap_or(""),
-                        "reason": condition.get("reason").and_then(Value::as_str).unwrap_or(""),
-                        "message": condition.get("message").and_then(Value::as_str).unwrap_or("")
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({
-        "name": name,
-        "namespace": namespace,
-        "phase": phase,
-        "status": display_status,
-        "healthy": healthy,
-        "ready": format!("{ready_count}/{total_count}"),
-        "ready_count": ready_count,
-        "total_count": total_count,
-        "restarts": restarts,
-        "node_name": node_name,
-        "pod_ip": pod_ip,
-        "created_at": created_at,
-        "labels": labels,
-        "containers": containers_info,
-        "init_containers": init_containers,
-        "init_ready_count": init_ready_count,
-        "last_termination": last_termination,
-        "conditions": conditions
-    })
-}
+const CLUSTER_SELECT_SQL: &str =
+    "SELECT c.id::bigint AS id, c.name, c.slug, c.environment, c.auth_type, c.api_server,
+            c.kube_context, c.encrypted_kubeconfig, c.encrypted_token, c.encrypted_ca_cert,
+            c.verify_ssl, c.default_namespace, c.require_prod_confirm, c.allow_ai_write,
+            c.is_default, c.enabled, c.description, c.last_version, c.last_node_count,
+            c.last_latency_ms, c.last_checked_at,
+            (SELECT COUNT(*)::bigint FROM public.k8s_k8sprojectnamespacebinding b WHERE b.cluster_id = c.id) AS project_binding_count,
+            c.sync_source_id::bigint AS sync_source_id,
+            COALESCE(s.name, '') AS sync_source_name,
+            c.synced_context, c.last_synced_at, c.created_at, c.updated_at
+     FROM public.k8s_k8scluster c
+     LEFT JOIN public.k8s_k8sgitlabsyncsource s ON s.id = c.sync_source_id";
 
-fn serialize_workload(item: &Value, kind: &str) -> Value {
-    let name = item.pointer("/metadata/name").and_then(Value::as_str).unwrap_or("");
-    let namespace = item.pointer("/metadata/namespace").and_then(Value::as_str).unwrap_or("");
-    let created_at = item
-        .pointer("/metadata/creationTimestamp")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let labels = item
-        .pointer("/metadata/labels")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let annotations = item
-        .pointer("/metadata/annotations")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let selector = item
-        .pointer("/spec/selector/matchLabels")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let containers: Vec<Value> = item
-        .pointer("/spec/template/spec/containers")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .map(|container| {
-                    json!({
-                        "name": container.get("name").and_then(Value::as_str).unwrap_or(""),
-                        "image": container.get("image").and_then(Value::as_str).unwrap_or("")
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let images: Vec<Value> = containers
-        .iter()
-        .map(|container| container["image"].clone())
-        .collect();
-    let (desired, ready, updated, available, strategy) = match kind {
-        "StatefulSet" => (
-            item.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(1),
-            item.pointer("/status/readyReplicas").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/status/updatedReplicas").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/status/readyReplicas").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/spec/updateStrategy/type")
-                .and_then(Value::as_str)
-                .unwrap_or("RollingUpdate"),
-        ),
-        "DaemonSet" => (
-            item.pointer("/status/desiredNumberScheduled")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            item.pointer("/status/numberReady").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/status/updatedNumberScheduled")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            item.pointer("/status/numberAvailable").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/spec/updateStrategy/type")
-                .and_then(Value::as_str)
-                .unwrap_or("RollingUpdate"),
-        ),
-        _ => (
-            item.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(1),
-            item.pointer("/status/readyReplicas").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/status/updatedReplicas").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/status/availableReplicas").and_then(Value::as_i64).unwrap_or(0),
-            item.pointer("/spec/strategy/type")
-                .and_then(Value::as_str)
-                .unwrap_or("RollingUpdate"),
-        ),
-    };
-    let health = if desired == 0 {
-        "scaled_zero"
-    } else if ready >= desired && updated >= desired {
-        "healthy"
-    } else if updated < desired {
-        "progressing"
-    } else {
-        "degraded"
-    };
-    let revision = annotations
-        .get("deployment.kubernetes.io/revision")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    json!({
-        "kind": kind,
-        "name": name,
-        "namespace": namespace,
-        "desired_replicas": desired,
-        "ready_replicas": ready,
-        "updated_replicas": updated,
-        "available_replicas": available,
-        "health": health,
-        "strategy": strategy,
-        "revision": revision,
-        "containers": containers,
-        "images": images,
-        "selector": selector,
-        "labels": labels,
-        "annotations": annotations,
-        "created_at": created_at
-    })
-}
-
-fn serialize_node(node: &Value) -> Value {
-    let name = node.pointer("/metadata/name").and_then(Value::as_str).unwrap_or("");
-    let created_at = node
-        .pointer("/metadata/creationTimestamp")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let ready = node
-        .pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .map(|conditions| {
-            conditions.iter().any(|condition| {
-                condition.get("type").and_then(Value::as_str) == Some("Ready")
-                    && condition.get("status").and_then(Value::as_str) == Some("True")
-            })
-        })
-        .unwrap_or(false);
-    let mut roles: Vec<String> = node
-        .pointer("/metadata/labels")
-        .and_then(Value::as_object)
-        .map(|labels| {
-            labels
-                .keys()
-                .filter_map(|key| key.strip_prefix("node-role.kubernetes.io/"))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if roles.is_empty() {
-        roles.push("worker".to_string());
-    }
-    let internal_ip = node
-        .pointer("/status/addresses")
-        .and_then(Value::as_array)
-        .and_then(|addresses| {
-            addresses
-                .iter()
-                .find(|entry| entry.get("type").and_then(Value::as_str) == Some("InternalIP"))
-                .and_then(|entry| entry.get("address").and_then(Value::as_str))
-        })
-        .unwrap_or("");
-    json!({
-        "name": name,
-        "ready": ready,
-        "unschedulable": node.pointer("/spec/unschedulable").and_then(Value::as_bool).unwrap_or(false),
-        "roles": roles,
-        "internal_ip": internal_ip,
-        "kubelet_version": node.pointer("/status/nodeInfo/kubeletVersion").and_then(Value::as_str).unwrap_or(""),
-        "os_image": node.pointer("/status/nodeInfo/osImage").and_then(Value::as_str).unwrap_or(""),
-        "architecture": node.pointer("/status/nodeInfo/architecture").and_then(Value::as_str).unwrap_or(""),
-        "cpu_capacity": node.pointer("/status/capacity/cpu").and_then(Value::as_str).unwrap_or(""),
-        "memory_capacity": node.pointer("/status/capacity/memory").and_then(Value::as_str).unwrap_or(""),
-        "cpu_allocatable": node.pointer("/status/allocatable/cpu").and_then(Value::as_str).unwrap_or(""),
-        "memory_allocatable": node.pointer("/status/allocatable/memory").and_then(Value::as_str).unwrap_or(""),
-        "pods_allocatable": node.pointer("/status/allocatable/pods").and_then(Value::as_str).unwrap_or(""),
-        "created_at": created_at
-    })
-}
-
-fn workload_api_path(namespace: &str, kind: &str, name: &str) -> String {
-    match kind.to_ascii_lowercase().as_str() {
-        "statefulset" | "statefulsets" => {
-            format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{name}")
-        }
-        "daemonset" | "daemonsets" => {
-            format!("/apis/apps/v1/namespaces/{namespace}/daemonsets/{name}")
-        }
-        "cronjob" | "cronjobs" => {
-            format!("/apis/batch/v1/namespaces/{namespace}/cronjobs/{name}")
-        }
-        "job" | "jobs" => format!("/apis/batch/v1/namespaces/{namespace}/jobs/{name}"),
-        _ => format!("/apis/apps/v1/namespaces/{namespace}/deployments/{name}"),
-    }
-}
-
-async fn fetch_cluster_by_id(
+pub async fn fetch_cluster_by_id(
     pool: &PgPool,
     cluster_id: i64,
 ) -> Result<K8sClusterRow, (StatusCode, String)> {
-    let row = sqlx::query(
-        "SELECT c.id::bigint AS id, c.name, c.slug, c.environment, c.auth_type, c.api_server,
-                c.kube_context, c.encrypted_kubeconfig, c.encrypted_token, c.encrypted_ca_cert,
-                c.verify_ssl, c.default_namespace, c.require_prod_confirm, c.allow_ai_write,
-                c.is_default, c.enabled, c.description, c.last_version, c.last_node_count,
-                c.last_latency_ms, c.last_checked_at,
-                (SELECT COUNT(*)::bigint FROM public.k8s_k8sprojectnamespacebinding b WHERE b.cluster_id = c.id) AS project_binding_count,
-                c.sync_source_id::bigint AS sync_source_id,
-                COALESCE(s.name, '') AS sync_source_name,
-                c.synced_context, c.last_synced_at, c.created_at, c.updated_at
-         FROM public.k8s_k8scluster c
-         LEFT JOIN public.k8s_k8sgitlabsyncsource s ON s.id = c.sync_source_id
-         WHERE c.id = $1",
-    )
-    .bind(cluster_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询 Kubernetes 集群失败：{error}")))?
-    .ok_or_else(|| (StatusCode::NOT_FOUND, "指定的 Kubernetes 集群不存在。".to_string()))?;
+    let query_sql = format!("{CLUSTER_SELECT_SQL} WHERE c.id = $1");
+    let row = sqlx::query(&query_sql)
+        .bind(cluster_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("查询 Kubernetes 集群失败：{error}"),
+            )
+        })?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "指定的 Kubernetes 集群不存在。".to_string()))?;
     K8sClusterRow::from_pg_row(&row).map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1182,48 +652,124 @@ async fn fetch_cluster_by_id(
     })
 }
 
-async fn fetch_cluster_by_reference(
-    pool: &PgPool,
-    payload: &Value,
-) -> Result<K8sClusterRow, (StatusCode, String)> {
-    if let Some(cluster_id) = payload
-        .get("cluster_id")
-        .or_else(|| payload.get("cluster"))
-        .and_then(|value| {
-            value
-                .as_i64()
-                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-        })
-    {
-        return fetch_cluster_by_id(pool, cluster_id).await;
+pub async fn fetch_enabled_clusters(pool: &PgPool) -> Result<Vec<K8sClusterRow>, (StatusCode, String)> {
+    let query_sql = format!(
+        "{CLUSTER_SELECT_SQL} WHERE c.enabled = TRUE ORDER BY c.is_default DESC, c.name ASC, c.id ASC"
+    );
+    let rows = sqlx::query(&query_sql)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("查询已启用的 Kubernetes 集群列表失败：{error}"),
+            )
+        })?;
+    let mut clusters = Vec::with_capacity(rows.len());
+    for row in rows {
+        clusters.push(K8sClusterRow::from_pg_row(&row).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("解析 Kubernetes 集群记录失败：{error}"),
+            )
+        })?);
     }
-    if let Some(slug) = payload
-        .get("cluster_slug")
-        .or_else(|| payload.get("cluster"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let row = sqlx::query(
+    Ok(clusters)
+}
+
+pub async fn fetch_visible_enabled_clusters(
+    pool: &PgPool,
+    caller: &AuthenticatedCaller,
+    project_id: Option<i64>,
+) -> Result<Vec<K8sClusterRow>, (StatusCode, String)> {
+    let rows = if let (Some(target_project_id), false) = (project_id, caller.is_platform_owner()) {
+        sqlx::query(
             "SELECT c.id::bigint AS id, c.name, c.slug, c.environment, c.auth_type, c.api_server,
                     c.kube_context, c.encrypted_kubeconfig, c.encrypted_token, c.encrypted_ca_cert,
                     c.verify_ssl, c.default_namespace, c.require_prod_confirm, c.allow_ai_write,
                     c.is_default, c.enabled, c.description, c.last_version, c.last_node_count,
                     c.last_latency_ms, c.last_checked_at,
-                    (SELECT COUNT(*)::bigint FROM public.k8s_k8sprojectnamespacebinding b WHERE b.cluster_id = c.id) AS project_binding_count,
+                    (SELECT COUNT(*)::bigint FROM public.k8s_k8sprojectnamespacebinding b2 WHERE b2.cluster_id = c.id) AS project_binding_count,
                     c.sync_source_id::bigint AS sync_source_id,
                     COALESCE(s.name, '') AS sync_source_name,
                     c.synced_context, c.last_synced_at, c.created_at, c.updated_at
              FROM public.k8s_k8scluster c
+             INNER JOIN public.k8s_k8sprojectnamespacebinding b ON b.cluster_id = c.id
              LEFT JOIN public.k8s_k8sgitlabsyncsource s ON s.id = c.sync_source_id
-             WHERE c.slug = $1
-             LIMIT 1",
+             WHERE b.project_id = $1 AND c.enabled = TRUE
+             ORDER BY c.is_default DESC, c.name ASC, c.id ASC",
         )
-        .bind(slug)
-        .fetch_optional(pool)
+        .bind(target_project_id)
+        .fetch_all(pool)
         .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询 Kubernetes 集群失败：{error}")))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("未找到匹配的 Kubernetes 集群：{slug}")))?;
+    } else {
+        let query_sql = format!(
+            "{CLUSTER_SELECT_SQL} WHERE c.enabled = TRUE ORDER BY c.is_default DESC, c.name ASC, c.id ASC"
+        );
+        sqlx::query(&query_sql).fetch_all(pool).await
+    }
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询可见 Kubernetes 集群失败：{error}"),
+        )
+    })?;
+
+    let mut clusters = Vec::with_capacity(rows.len());
+    for row in rows {
+        clusters.push(K8sClusterRow::from_pg_row(&row).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("解析 Kubernetes 集群记录失败：{error}"),
+            )
+        })?);
+    }
+    Ok(clusters)
+}
+
+pub async fn fetch_cluster_by_reference(
+    pool: &PgPool,
+    payload: &Value,
+) -> Result<K8sClusterRow, (StatusCode, String)> {
+    let reference_value = payload
+        .get("cluster_id")
+        .or_else(|| payload.get("cluster_ref"))
+        .or_else(|| payload.get("cluster"))
+        .or_else(|| payload.get("cluster_slug"));
+
+    if let Some(cluster_id) = reference_value.and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+    }) {
+        return fetch_cluster_by_id(pool, cluster_id).await;
+    }
+
+    if let Some(slug) = payload
+        .get("cluster_slug")
+        .or_else(|| payload.get("cluster_ref"))
+        .or_else(|| payload.get("cluster"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let query_sql = format!("{CLUSTER_SELECT_SQL} WHERE c.slug = $1 LIMIT 1");
+        let row = sqlx::query(&query_sql)
+            .bind(slug)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("查询 Kubernetes 集群失败：{error}"),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("未找到匹配的 Kubernetes 集群：{slug}"),
+                )
+            })?;
         return K8sClusterRow::from_pg_row(&row).map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1231,26 +777,20 @@ async fn fetch_cluster_by_reference(
             )
         });
     }
-    let row = sqlx::query(
-        "SELECT c.id::bigint AS id, c.name, c.slug, c.environment, c.auth_type, c.api_server,
-                c.kube_context, c.encrypted_kubeconfig, c.encrypted_token, c.encrypted_ca_cert,
-                c.verify_ssl, c.default_namespace, c.require_prod_confirm, c.allow_ai_write,
-                c.is_default, c.enabled, c.description, c.last_version, c.last_node_count,
-                c.last_latency_ms, c.last_checked_at,
-                (SELECT COUNT(*)::bigint FROM public.k8s_k8sprojectnamespacebinding b WHERE b.cluster_id = c.id) AS project_binding_count,
-                c.sync_source_id::bigint AS sync_source_id,
-                COALESCE(s.name, '') AS sync_source_name,
-                c.synced_context, c.last_synced_at, c.created_at, c.updated_at
-         FROM public.k8s_k8scluster c
-         LEFT JOIN public.k8s_k8sgitlabsyncsource s ON s.id = c.sync_source_id
-         WHERE c.enabled = TRUE
-         ORDER BY c.is_default DESC, c.id ASC
-         LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询默认 Kubernetes 集群失败：{error}")))?
-    .ok_or_else(|| (StatusCode::NOT_FOUND, "未找到可用的 Kubernetes 集群。".to_string()))?;
+
+    let query_sql = format!(
+        "{CLUSTER_SELECT_SQL} WHERE c.enabled = TRUE ORDER BY c.is_default DESC, c.id ASC LIMIT 1"
+    );
+    let row = sqlx::query(&query_sql)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("查询默认 Kubernetes 集群失败：{error}"),
+            )
+        })?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "未找到可用的 Kubernetes 集群。".to_string()))?;
     K8sClusterRow::from_pg_row(&row).map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1273,6 +813,13 @@ pub fn build_router(state: Arc<K8sPluginState>) -> Router {
             "/_internal/services/{service_name}/call",
             post(internal_call_service),
         )
+        .route("/_internal/cleanup/providers", get(internal_cleanup_providers))
+        .route("/_internal/cleanup/preview", post(internal_cleanup_preview))
+        .route("/_internal/cleanup/run", post(internal_cleanup_run))
+        .route(
+            "/ws/k8s/clusters/{cluster_id}/pods/{pod_name}/exec",
+            get(ws_pod_exec),
+        )
         .route(
             "/api/k8s/clusters",
             get(list_clusters).post(create_cluster),
@@ -1293,13 +840,19 @@ pub fn build_router(state: Arc<K8sPluginState>) -> Router {
             "/api/k8s/clusters/{cluster_id}/namespaces",
             get(list_namespaces),
         )
-        .route("/api/k8s/clusters/{cluster_id}/overview", get(cluster_overview))
+        .route(
+            "/api/k8s/clusters/{cluster_id}/overview",
+            get(cluster_overview),
+        )
         .route("/api/k8s/clusters/{cluster_id}/nodes", get(list_nodes))
         .route(
             "/api/k8s/clusters/{cluster_id}/nodes/{node_name}/cordon",
-            post(cordon_node),
+            post(cordon_node_handler),
         )
-        .route("/api/k8s/clusters/{cluster_id}/workloads", get(list_workloads))
+        .route(
+            "/api/k8s/clusters/{cluster_id}/workloads",
+            get(list_workloads),
+        )
         .route(
             "/api/k8s/clusters/{cluster_id}/workloads/{kind}/{name}",
             get(get_workload).delete(delete_workload),
@@ -1325,14 +878,17 @@ pub fn build_router(state: Arc<K8sPluginState>) -> Router {
             get(diagnose_workload),
         )
         .route("/api/k8s/clusters/{cluster_id}/pods", get(list_pods))
-        .route("/api/k8s/clusters/{cluster_id}/pods/{pod_name}", delete(delete_pod))
+        .route(
+            "/api/k8s/clusters/{cluster_id}/pods/{pod_name}",
+            delete(delete_pod),
+        )
         .route(
             "/api/k8s/clusters/{cluster_id}/pods/{pod_name}/logs",
             get(get_pod_logs),
         )
         .route(
             "/api/stream/k8s/clusters/{cluster_id}/pods/{pod_name}/logs",
-            get(stream_pod_logs),
+            get(stream_pod_logs_get).post(stream_pod_logs_post),
         )
         .route(
             "/api/k8s/clusters/{cluster_id}/jobs",
@@ -1368,10 +924,7 @@ pub fn build_router(state: Arc<K8sPluginState>) -> Router {
             "/api/k8s/sync-sources/{source_id}/sync",
             post(trigger_sync_source),
         )
-        .route(
-            "/api/k8s/bindings",
-            get(list_bindings).post(create_binding),
-        )
+        .route("/api/k8s/bindings", get(list_bindings).post(create_binding))
         .route(
             "/api/k8s/bindings/{binding_id}",
             patch(update_binding).delete(delete_binding),
@@ -1397,14 +950,23 @@ async fn internal_health() -> Json<Value> {
     }))
 }
 
-async fn internal_manifest() -> Json<Value> {
+async fn internal_manifest(
+    State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
     let manifest: Value = serde_json::from_str(include_str!("../plugin.json"))
         .unwrap_or_else(|_| json!({ "id": "k8s" }));
-    Json(manifest)
+    Json(manifest).into_response()
 }
 
-async fn internal_hook() -> Json<Value> {
-    Json(json!({ "ok": true }))
+async fn internal_hook(State(state): State<Arc<K8sPluginState>>, headers: HeaderMap) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    Json(json!({ "ok": true })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1417,7 +979,20 @@ async fn list_clusters(
     headers: HeaderMap,
     Query(query): Query<ClusterListQuery>,
 ) -> Response {
-    let rows = if let (Some(project_id), false) = (query.project_id, is_platform_owner(&headers)) {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
+    let rows = if let (Some(target_project_id), false) = (project_id, caller.is_platform_owner()) {
         sqlx::query(
             "SELECT c.id::bigint AS id, c.name, c.slug, c.environment, c.auth_type, c.api_server,
                     c.kube_context, c.encrypted_kubeconfig, c.encrypted_token, c.encrypted_ca_cert,
@@ -1434,26 +1009,14 @@ async fn list_clusters(
              WHERE b.project_id = $1 AND c.enabled = TRUE
              ORDER BY c.is_default DESC, c.name ASC, c.id ASC",
         )
-        .bind(project_id)
+        .bind(target_project_id)
         .fetch_all(&state.pool)
         .await
     } else {
-        sqlx::query(
-            "SELECT c.id::bigint AS id, c.name, c.slug, c.environment, c.auth_type, c.api_server,
-                    c.kube_context, c.encrypted_kubeconfig, c.encrypted_token, c.encrypted_ca_cert,
-                    c.verify_ssl, c.default_namespace, c.require_prod_confirm, c.allow_ai_write,
-                    c.is_default, c.enabled, c.description, c.last_version, c.last_node_count,
-                    c.last_latency_ms, c.last_checked_at,
-                    (SELECT COUNT(*)::bigint FROM public.k8s_k8sprojectnamespacebinding b WHERE b.cluster_id = c.id) AS project_binding_count,
-                    c.sync_source_id::bigint AS sync_source_id,
-                    COALESCE(s.name, '') AS sync_source_name,
-                    c.synced_context, c.last_synced_at, c.created_at, c.updated_at
-             FROM public.k8s_k8scluster c
-             LEFT JOIN public.k8s_k8sgitlabsyncsource s ON s.id = c.sync_source_id
-             ORDER BY c.is_default DESC, c.name ASC, c.id ASC",
-        )
-        .fetch_all(&state.pool)
-        .await
+        let query_sql = format!(
+            "{CLUSTER_SELECT_SQL} ORDER BY c.is_default DESC, c.name ASC, c.id ASC"
+        );
+        sqlx::query(&query_sql).fetch_all(&state.pool).await
     };
     let rows = match rows {
         Ok(items) => items,
@@ -1531,6 +1094,16 @@ async fn create_cluster(
     headers: HeaderMap,
     Json(payload): Json<CreateClusterPayload>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+
     let mut api_server = payload.api_server.trim().to_string();
     let mut kube_context = payload.kube_context.trim().to_string();
     if payload.auth_type == "kubeconfig" {
@@ -1540,16 +1113,15 @@ async fn create_cluster(
                 "Kubeconfig 接入模式必须提供 Kubeconfig 内容。",
             );
         }
-        if let Ok(metadata) = parse_kubeconfig_yaml(&payload.kubeconfig) {
-            if kube_context.is_empty() {
-                kube_context = metadata["current_context"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-            }
-            if api_server.is_empty() {
-                api_server = metadata["api_server"].as_str().unwrap_or("").to_string();
-            }
+        let metadata = match extract_kubeconfig_metadata(&payload.kubeconfig) {
+            Ok(parsed) => parsed,
+            Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+        };
+        if kube_context.is_empty() {
+            kube_context = metadata.current_context;
+        }
+        if api_server.is_empty() {
+            api_server = metadata.api_server;
         }
     } else if payload.auth_type == "token" {
         if api_server.is_empty() {
@@ -1633,8 +1205,9 @@ async fn create_cluster(
                 .record_audit(
                     Some(&cluster),
                     None,
-                    caller_user_id(&headers),
+                    Some(caller.id),
                     "console",
+                    None,
                     "",
                     "K8sCluster",
                     &cluster.slug,
@@ -1657,7 +1230,20 @@ struct KubeconfigBody {
     kubeconfig: String,
 }
 
-async fn parse_kubeconfig_handler(Json(payload): Json<KubeconfigBody>) -> Response {
+async fn parse_kubeconfig_handler(
+    State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
+    Json(payload): Json<KubeconfigBody>,
+) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
     match parse_kubeconfig_yaml(&payload.kubeconfig) {
         Ok(parsed) => Json(parsed).into_response(),
         Err(message) => error_response(StatusCode::BAD_REQUEST, message),
@@ -1666,8 +1252,18 @@ async fn parse_kubeconfig_handler(Json(payload): Json<KubeconfigBody>) -> Respon
 
 async fn get_cluster(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", None).await
+    {
+        return error_response(status, message);
+    }
     match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(cluster) => Json(cluster.to_api_json()).into_response(),
         Err((status, message)) => error_response(status, message),
@@ -1680,6 +1276,15 @@ async fn update_cluster(
     Path(cluster_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
     let existing = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1704,21 +1309,35 @@ async fn update_cluster(
         .and_then(Value::as_str)
         .map(|value| value.trim().to_string())
         .unwrap_or(existing.auth_type);
-    let api_server = payload
+    let mut api_server = payload
         .get("api_server")
         .and_then(Value::as_str)
         .map(|value| value.trim().to_string())
         .unwrap_or(existing.api_server);
-    let kube_context = payload
+    let mut kube_context = payload
         .get("kube_context")
         .and_then(Value::as_str)
         .map(|value| value.trim().to_string())
         .unwrap_or(existing.kube_context);
     let encrypted_kubeconfig = match payload.get("kubeconfig").and_then(Value::as_str) {
-        Some(raw) if !raw.is_empty() => match state.encrypt_secret(raw).await {
-            Ok(value) => value,
-            Err((status, message)) => return error_response(status, message),
-        },
+        Some(raw) if !raw.trim().is_empty() => {
+            if auth_type == "kubeconfig" {
+                let metadata = match extract_kubeconfig_metadata(raw) {
+                    Ok(parsed) => parsed,
+                    Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+                };
+                if kube_context.is_empty() {
+                    kube_context = metadata.current_context;
+                }
+                if api_server.is_empty() {
+                    api_server = metadata.api_server;
+                }
+            }
+            match state.encrypt_secret(raw).await {
+                Ok(value) => value,
+                Err((status, message)) => return error_response(status, message),
+            }
+        }
         _ => existing.encrypted_kubeconfig,
     };
     let encrypted_token = match payload.get("token").and_then(Value::as_str) {
@@ -1815,8 +1434,9 @@ async fn update_cluster(
                 .record_audit(
                     Some(&updated),
                     None,
-                    caller_user_id(&headers),
+                    Some(caller.id),
                     "console",
+                    None,
                     "",
                     "K8sCluster",
                     &updated.slug,
@@ -1839,6 +1459,15 @@ async fn delete_cluster(
     headers: HeaderMap,
     Path(cluster_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1857,8 +1486,9 @@ async fn delete_cluster(
         .record_audit(
             None,
             None,
-            caller_user_id(&headers),
+            Some(caller.id),
             "console",
+            None,
             "",
             "K8sCluster",
             &cluster.slug,
@@ -1875,199 +1505,208 @@ async fn delete_cluster(
 
 async fn test_cluster(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", None).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let started = Instant::now();
-    let version_json = match connection.get_json("/version").await {
-        Ok(value) => value,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let node_count = connection
-        .get_json("/api/v1/nodes")
-        .await
-        .ok()
-        .and_then(|value| value.get("items").and_then(Value::as_array).map(Vec::len))
-        .unwrap_or(0) as i32;
-    let git_version = version_json
-        .get("gitVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-    let latency_ms = started.elapsed().as_millis() as i32;
-    let _ = sqlx::query(
-        "UPDATE public.k8s_k8scluster
-         SET last_version = $2, last_node_count = $3, last_latency_ms = $4,
-             last_checked_at = NOW(), updated_at = NOW()
-         WHERE id = $1",
-    )
-    .bind(cluster.id)
-    .bind(&git_version)
-    .bind(node_count)
-    .bind(latency_ms)
-    .execute(&state.pool)
-    .await;
-    Json(json!({
-        "connected": true,
-        "ok": true,
-        "version": git_version,
-        "node_count": node_count,
-        "latency_ms": latency_ms
-    }))
-    .into_response()
+    match test_cluster_connection(&state, &cluster).await {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 #[derive(Deserialize, Default)]
 struct NamespaceQuery {
+    project_id: Option<i64>,
     namespace: Option<String>,
     kind: Option<String>,
     name: Option<String>,
+    api_version: Option<String>,
     label_selector: Option<String>,
     involved_name: Option<String>,
     container: Option<String>,
     tail_lines: Option<i64>,
     previous: Option<String>,
+    timestamps: Option<String>,
+    follow: Option<String>,
     reveal_secrets: Option<String>,
+    confirm_name: Option<String>,
+}
+
+fn parse_optional_json_body(bytes: &Bytes) -> Result<Option<Value>, (StatusCode, String)> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let parsed: Value = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "请求体不是有效的 JSON 对象。".to_string(),
+        )
+    })?;
+    if !parsed.is_object() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "请求体不是有效的 JSON 对象。".to_string(),
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+fn parse_query_bool(raw: Option<&str>, default_value: bool) -> bool {
+    let Some(text) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default_value;
+    };
+    if default_value {
+        !matches!(text.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+    } else {
+        matches!(text.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    }
+}
+
+fn read_string_from_body_or_query<'a>(
+    body: Option<&'a Value>,
+    query_value: Option<&'a str>,
+    field_name: &str,
+) -> Option<&'a str> {
+    query_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            body.and_then(|value| value.get(field_name))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
 }
 
 async fn list_namespaces(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
+    Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let mut namespaces: Vec<String> = match connection.get_json("/api/v1/namespaces").await {
-        Ok(data) => data["items"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.pointer("/metadata/name").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+    let all_namespaces = match k8s_list_namespaces(&connection).await {
+        Ok(list) => list,
         Err((status, message)) => return error_response(status, message),
     };
-    namespaces.sort();
+    let allowed = match filter_allowed_namespaces(
+        &state.pool,
+        &caller,
+        &cluster,
+        all_namespaces,
+        project_id,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let default_namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(namespace) => namespace,
+        Err((status, message)) => return error_response(status, message),
+    };
     Json(json!({
-        "namespaces": namespaces,
-        "default_namespace": cluster.default_namespace
+        "namespaces": allowed,
+        "default_namespace": default_namespace
     }))
     .into_response()
 }
 
 async fn cluster_overview(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let deployments = connection
-        .get_json(&format!("/apis/apps/v1/namespaces/{namespace}/deployments"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let statefulsets = connection
-        .get_json(&format!("/apis/apps/v1/namespaces/{namespace}/statefulsets"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let daemonsets = connection
-        .get_json(&format!("/apis/apps/v1/namespaces/{namespace}/daemonsets"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let pods = connection
-        .get_json(&format!("/api/v1/namespaces/{namespace}/pods"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let events = connection
-        .get_json(&format!("/api/v1/namespaces/{namespace}/events"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-
-    let serialized_deployments: Vec<Value> = deployments
-        .iter()
-        .map(|item| serialize_workload(item, "Deployment"))
-        .collect();
-    let serialized_pods: Vec<Value> = pods.iter().map(serialize_pod).collect();
-    let deployment_healthy = serialized_deployments
-        .iter()
-        .filter(|item| item["health"] == "healthy")
-        .count();
-    let pod_ready = serialized_pods
-        .iter()
-        .filter(|item| item["healthy"] == true)
-        .count();
-    let abnormal_pods: Vec<Value> = serialized_pods
-        .iter()
-        .filter(|item| item["healthy"] == false && item["phase"] != "Succeeded")
-        .take(20)
-        .cloned()
-        .collect();
-    let mut warning_events: Vec<Value> = events
-        .iter()
-        .filter(|event| event.get("type").and_then(Value::as_str) == Some("Warning"))
-        .map(|event| {
-            let last_timestamp = event
-                .get("lastTimestamp")
-                .or_else(|| event.get("eventTime"))
-                .or_else(|| event.pointer("/metadata/creationTimestamp"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            json!({
-                "name": event.pointer("/metadata/name").and_then(Value::as_str).unwrap_or(""),
-                "type": "Warning",
-                "reason": event.get("reason").and_then(Value::as_str).unwrap_or(""),
-                "message": event.get("message").and_then(Value::as_str).unwrap_or(""),
-                "count": event.get("count").and_then(Value::as_i64).unwrap_or(1),
-                "involved_kind": event.pointer("/involvedObject/kind").and_then(Value::as_str).unwrap_or(""),
-                "involved_name": event.pointer("/involvedObject/name").and_then(Value::as_str).unwrap_or(""),
-                "last_timestamp": last_timestamp
-            })
-        })
-        .collect();
-    warning_events.sort_by(|left, right| {
-        right["last_timestamp"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(left["last_timestamp"].as_str().unwrap_or(""))
-    });
-    let warning_event_count = warning_events.len();
-    let recent_warnings: Vec<Value> = warning_events.iter().take(10).cloned().collect();
-    warning_events.truncate(20);
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let mut overview = match get_cluster_overview(&connection, &namespace).await {
+        Ok(data) => data,
+        Err((status, message)) => return error_response(status, message),
+    };
     let recent_change_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM public.k8s_k8sauditlog WHERE cluster_id = $1 AND namespace = $2",
     )
@@ -2076,54 +1715,58 @@ async fn cluster_overview(
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
-
-    Json(json!({
-        "namespace": namespace,
-        "deployment_total": serialized_deployments.len(),
-        "deployment_healthy": deployment_healthy,
-        "statefulset_total": statefulsets.len(),
-        "daemonset_total": daemonsets.len(),
-        "pod_total": serialized_pods.len(),
-        "pod_ready": pod_ready,
-        "abnormal_pods": abnormal_pods,
-        "warning_event_count": warning_event_count,
-        "recent_warnings": recent_warnings,
-        "warning_events": warning_events,
-        "recent_change_count": recent_change_count
-    }))
-    .into_response()
+    if let Some(object) = overview.as_object_mut() {
+        object.insert(
+            "recent_change_count".to_string(),
+            json!(recent_change_count),
+        );
+    }
+    Json(overview).into_response()
 }
 
 async fn list_nodes(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", None).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let data = match connection.get_json("/api/v1/nodes").await {
-        Ok(value) => value,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let nodes: Vec<Value> = data
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().map(serialize_node).collect())
-        .unwrap_or_default();
-    Json(json!({ "nodes": nodes })).into_response()
+    match k8s_list_nodes(&connection).await {
+        Ok(nodes) => Json(json!({ "nodes": nodes })).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
-async fn cordon_node(
+async fn cordon_node_handler(
     State(state): State<Arc<K8sPluginState>>,
     headers: HeaderMap,
     Path((cluster_id, node_name)): Path<(i64, String)>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -2133,29 +1776,28 @@ async fn cordon_node(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    if let Err((status, message)) = connection
-        .patch_json(
-            &format!("/api/v1/nodes/{node_name}"),
-            "application/strategic-merge-patch+json",
-            &json!({ "spec": { "unschedulable": unschedulable } }),
-        )
-        .await
-    {
-        return error_response(status, message);
-    }
+    let result = match cordon_node(&connection, &node_name, unschedulable).await {
+        Ok(data) => data,
+        Err((status, message)) => return error_response(status, message),
+    };
     state
         .record_audit(
             Some(&cluster),
             None,
-            caller_user_id(&headers),
+            Some(caller.id),
             "console",
+            None,
             "",
             "Node",
             &node_name,
-            if unschedulable { "node.cordon" } else { "node.uncordon" },
+            if unschedulable {
+                "node.cordon"
+            } else {
+                "node.uncordon"
+            },
             &format!(
                 "{}节点 {node_name}",
                 if unschedulable { "禁止调度" } else { "恢复调度" }
@@ -2166,82 +1808,123 @@ async fn cordon_node(
             "",
         )
         .await;
-    Json(json!({ "node_name": node_name, "unschedulable": unschedulable })).into_response()
+    Json(result).into_response()
 }
 
 async fn list_workloads(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
     let kind = query
         .kind
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Deployment".to_string());
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let api_path = match kind.as_str() {
-        "StatefulSet" => format!("/apis/apps/v1/namespaces/{namespace}/statefulsets"),
-        "DaemonSet" => format!("/apis/apps/v1/namespaces/{namespace}/daemonsets"),
-        _ => format!("/apis/apps/v1/namespaces/{namespace}/deployments"),
-    };
-    let data = match connection.get_json(&api_path).await {
-        Ok(value) => value,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let items: Vec<Value> = data
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .map(|entry| serialize_workload(entry, &kind))
-                .collect()
-        })
-        .unwrap_or_default();
-    Json(json!({ "namespace": namespace, "kind": kind, "items": items })).into_response()
+    match k8s_list_workloads(&connection, &namespace, &kind).await {
+        Ok(items) => Json(json!({ "namespace": namespace, "kind": kind, "items": items })).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn get_workload(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path((cluster_id, kind, name)): Path<(i64, String, String)>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let path = workload_api_path(&namespace, &kind, &name);
-    match connection.get_json(&path).await {
-        Ok(raw) => {
-            let summary = serialize_workload(&raw, &kind);
-            Json(json!({
-                "workload": summary,
-                "raw": raw,
-                "pods": [],
-                "events": [],
-                "revisions": []
-            }))
-            .into_response()
-        }
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match get_workload_detail(&connection, &namespace, &kind, &name).await {
+        Ok(detail) => Json(detail).into_response(),
         Err((status, message)) => error_response(status, message),
     }
 }
@@ -2251,98 +1934,183 @@ async fn delete_workload(
     headers: HeaderMap,
     Path((cluster_id, kind, name)): Path<(i64, String, String)>,
     Query(query): Query<NamespaceQuery>,
+    body_bytes: Bytes,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let body = match parse_optional_json_body(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, body.as_ref()) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.delete", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let path = workload_api_path(&namespace, &kind, &name);
-    if let Err((status, message)) = connection.delete_json(&path).await {
+    let requested_ns = read_string_from_body_or_query(
+        body.as_ref(),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
         return error_response(status, message);
     }
+    let confirm_name = read_string_from_body_or_query(
+        body.as_ref(),
+        query.confirm_name.as_deref(),
+        "confirm_name",
+    )
+    .unwrap_or("");
+    if let Err((status, message)) = assert_production_confirmation(&cluster, &name, confirm_name) {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let before_yaml = get_resource_yaml(&connection, &namespace, None, &kind, &name)
+        .await
+        .unwrap_or_default();
+    let result = match delete_resource(&connection, &namespace, None, &kind, &name).await {
+        Ok(deleted) => deleted,
+        Err((status, message)) => return error_response(status, message),
+    };
     state
         .record_audit(
             Some(&cluster),
-            None,
-            caller_user_id(&headers),
+            project_id,
+            Some(caller.id),
             "console",
+            None,
             &namespace,
             &kind,
             &name,
             "workload.delete",
             &format!("删除 {kind}/{name}"),
-            "",
+            &before_yaml,
             "",
             true,
             "",
         )
         .await;
-    Json(json!({ "deleted": true, "kind": kind, "name": name, "namespace": namespace }))
-        .into_response()
-}
-
-#[derive(Deserialize)]
-struct ScaleBody {
-    #[serde(default)]
-    namespace: String,
-    replicas: u32,
+    Json(result).into_response()
 }
 
 async fn scale_workload(
     State(state): State<Arc<K8sPluginState>>,
     headers: HeaderMap,
     Path((cluster_id, kind, name)): Path<(i64, String, String)>,
-    Json(payload): Json<ScaleBody>,
+    Query(query): Query<NamespaceQuery>,
+    Json(payload): Json<Value>,
 ) -> Response {
-    let patch_body = match build_scale_patch(payload.replicas) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, Some(&payload)) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.operate", project_id).await
+    {
+        return error_response(status, message);
+    }
+    let Some(replicas) = payload.get("replicas").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    }) else {
+        return error_response(StatusCode::BAD_REQUEST, "副本数必须是有效整数。");
     };
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = if payload.namespace.trim().is_empty() {
-        cluster.default_namespace.clone()
-    } else {
-        payload.namespace.trim().to_string()
-    };
+    let requested_ns = read_string_from_body_or_query(
+        Some(&payload),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    if replicas == 0 {
+        let confirm_name = payload
+            .get("confirm_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Err((status, message)) = assert_production_confirmation(&cluster, &name, confirm_name)
+        {
+            return error_response(status, message);
+        }
+    }
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let path = workload_api_path(&namespace, &kind, &name);
-    match connection
-        .patch_json(&path, "application/strategic-merge-patch+json", &patch_body)
-        .await
-    {
-        Ok(updated) => {
+    match k8s_scale_workload(&connection, &namespace, &kind, &name, replicas).await {
+        Ok(result) => {
+            let previous_replicas = result["previous_replicas"].as_i64().unwrap_or(0);
             state
                 .record_audit(
                     Some(&cluster),
-                    None,
-                    caller_user_id(&headers),
+                    project_id,
+                    Some(caller.id),
                     "console",
+                    None,
                     &namespace,
                     &kind,
                     &name,
                     "workload.scale",
-                    &format!("调整 {kind}/{name} 副本数为 {}", payload.replicas),
+                    &format!("调整 {kind}/{name} 副本数：{previous_replicas} -> {replicas}"),
                     "",
                     "",
                     true,
                     "",
                 )
                 .await;
-            Json(updated).into_response()
+            Json(result).into_response()
         }
         Err((status, message)) => error_response(status, message),
     }
@@ -2352,35 +2120,63 @@ async fn restart_workload(
     State(state): State<Arc<K8sPluginState>>,
     headers: HeaderMap,
     Path((cluster_id, kind, name)): Path<(i64, String, String)>,
+    Query(query): Query<NamespaceQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, Some(&payload)) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.operate", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = payload
-        .get("namespace")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(&cluster.default_namespace);
-    let patch_body = build_rollout_restart_patch(&Utc::now().to_rfc3339()).unwrap();
+    let requested_ns = read_string_from_body_or_query(
+        Some(&payload),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let path = workload_api_path(namespace, &kind, &name);
-    match connection
-        .patch_json(&path, "application/strategic-merge-patch+json", &patch_body)
-        .await
-    {
-        Ok(updated) => {
+    match k8s_restart_workload(&connection, &namespace, &kind, &name).await {
+        Ok(result) => {
             state
                 .record_audit(
                     Some(&cluster),
-                    None,
-                    caller_user_id(&headers),
+                    project_id,
+                    Some(caller.id),
                     "console",
-                    namespace,
+                    None,
+                    &namespace,
                     &kind,
                     &name,
                     "workload.restart",
@@ -2391,7 +2187,7 @@ async fn restart_workload(
                     "",
                 )
                 .await;
-            Json(updated).into_response()
+            Json(result).into_response()
         }
         Err((status, message)) => error_response(status, message),
     }
@@ -2401,28 +2197,58 @@ async fn set_workload_image(
     State(state): State<Arc<K8sPluginState>>,
     headers: HeaderMap,
     Path((cluster_id, kind, name)): Path<(i64, String, String)>,
+    Query(query): Query<NamespaceQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, Some(&payload)) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.operate", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = payload
-        .get("namespace")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(&cluster.default_namespace);
-    let mut containers = Vec::new();
+    let requested_ns = read_string_from_body_or_query(
+        Some(&payload),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+
+    let mut container_images = BTreeMap::new();
     if let Some(images_map) = payload.get("images").and_then(Value::as_object) {
-        for (container_name, image_val) in images_map {
-            if let Err(message) = validate_k8s_name(container_name) {
-                return error_response(StatusCode::BAD_REQUEST, message);
-            }
-            let image = image_val.as_str().unwrap_or("").trim();
+        for (container_name, image_value) in images_map {
+            let image = image_value.as_str().unwrap_or("").trim();
             if image.is_empty() {
-                return error_response(StatusCode::BAD_REQUEST, "容器镜像地址不能为空");
+                return error_response(StatusCode::BAD_REQUEST, "容器镜像地址不能为空。");
             }
-            containers.push(json!({ "name": container_name, "image": image }));
+            container_images.insert(container_name.clone(), image.to_string());
         }
     } else {
         let container_name = payload
@@ -2441,42 +2267,53 @@ async fn set_workload_image(
                 "请提供 container 与 image，或提供 images 映射对象。",
             );
         }
-        if let Err(message) = validate_k8s_name(container_name) {
-            return error_response(StatusCode::BAD_REQUEST, message);
-        }
-        containers.push(json!({ "name": container_name, "image": image }));
+        container_images.insert(container_name.to_string(), image.to_string());
     }
-    let patch_body = json!({
-        "spec": { "template": { "spec": { "containers": containers } } }
-    });
+
+    let change_cause = payload
+        .get("change_cause")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let path = workload_api_path(namespace, &kind, &name);
-    match connection
-        .patch_json(&path, "application/strategic-merge-patch+json", &patch_body)
-        .await
+    match set_workload_images(
+        &connection,
+        &namespace,
+        &kind,
+        &name,
+        &container_images,
+        change_cause,
+    )
+    .await
     {
-        Ok(updated) => {
+        Ok(result) => {
+            let summary_pairs: Vec<String> = container_images
+                .iter()
+                .map(|(container, image)| format!("{container}={image}"))
+                .collect();
+            let before_snapshot = result["previous_images"].to_string();
+            let after_snapshot = result["updated_images"].to_string();
             state
                 .record_audit(
                     Some(&cluster),
-                    None,
-                    caller_user_id(&headers),
+                    project_id,
+                    Some(caller.id),
                     "console",
-                    namespace,
+                    None,
+                    &namespace,
                     &kind,
                     &name,
                     "workload.set_image",
-                    &format!("更新 {kind}/{name} 容器镜像"),
-                    "",
-                    "",
+                    &format!("更新 {kind}/{name} 容器镜像：{}", summary_pairs.join(", ")),
+                    &before_snapshot,
+                    &after_snapshot,
                     true,
                     "",
                 )
                 .await;
-            Json(updated).into_response()
+            Json(result).into_response()
         }
         Err((status, message)) => error_response(status, message),
     }
@@ -2486,99 +2323,213 @@ async fn rollback_workload(
     State(state): State<Arc<K8sPluginState>>,
     headers: HeaderMap,
     Path((cluster_id, kind, name)): Path<(i64, String, String)>,
+    Query(query): Query<NamespaceQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, Some(&payload)) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.operate", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = payload
-        .get("namespace")
+    let requested_ns = read_string_from_body_or_query(
+        Some(&payload),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let confirm_name = payload
+        .get("confirm_name")
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(&cluster.default_namespace);
-    let revision = payload.get("revision").and_then(Value::as_i64).unwrap_or(0);
-    state
-        .record_audit(
-            Some(&cluster),
-            None,
-            caller_user_id(&headers),
-            "console",
-            namespace,
-            &kind,
-            &name,
-            "workload.rollback",
-            &format!("回滚 {kind}/{name} 至 Revision #{revision}"),
-            "",
-            "",
-            true,
-            "",
-        )
-        .await;
-    Json(json!({
-        "ok": true,
-        "kind": kind,
-        "name": name,
-        "rolled_back_to_revision": revision
-    }))
-    .into_response()
+        .unwrap_or("");
+    if let Err((status, message)) = assert_production_confirmation(&cluster, &name, confirm_name) {
+        return error_response(status, message);
+    }
+    let target_revision = match payload.get("revision") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::Number(number)) => match number.as_i64().filter(|value| *value > 0) {
+            Some(parsed) => Some(parsed),
+            None => return error_response(StatusCode::BAD_REQUEST, "Revision 参数必须是正整数。"),
+        },
+        Some(Value::String(text)) => match text.trim().parse::<i64>().ok().filter(|value| *value > 0) {
+            Some(parsed) => Some(parsed),
+            None => return error_response(StatusCode::BAD_REQUEST, "Revision 参数必须是正整数。"),
+        },
+        _ => return error_response(StatusCode::BAD_REQUEST, "Revision 参数必须是正整数。"),
+    };
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match undo_workload_rollout(&connection, &namespace, &kind, &name, target_revision).await {
+        Ok(result) => {
+            let rolled = result["rolled_back_to_revision"].as_i64().unwrap_or(0);
+            state
+                .record_audit(
+                    Some(&cluster),
+                    project_id,
+                    Some(caller.id),
+                    "console",
+                    None,
+                    &namespace,
+                    &kind,
+                    &name,
+                    "workload.rollback",
+                    &format!("回滚 {kind}/{name} 至 Revision #{rolled}"),
+                    "",
+                    "",
+                    true,
+                    "",
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn diagnose_workload(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path((cluster_id, kind, name)): Path<(i64, String, String)>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.logs", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let diagnosis = assess_pod_health("Running", 0, 1, 1);
-    Json(json!({
-        "cluster": cluster.slug,
-        "namespace": namespace,
-        "kind": kind,
-        "name": name,
-        "diagnosis": diagnosis
-    }))
-    .into_response()
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match k8s_diagnose_workload(&connection, &cluster.slug, &namespace, &kind, &name).await {
+        Ok(report) => Json(report).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn list_pods(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let mut path = format!("/api/v1/namespaces/{namespace}/pods");
-    if let Some(selector) = query.label_selector.filter(|value| !value.trim().is_empty()) {
-        path.push_str(&format!("?labelSelector={selector}"));
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
     }
-    let data = match connection.get_json(&path).await {
-        Ok(value) => value,
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let items: Vec<Value> = data
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|entries| entries.iter().map(serialize_pod).collect())
-        .unwrap_or_default();
-    Json(json!({ "namespace": namespace, "items": items })).into_response()
+    let label_selector = query.label_selector.unwrap_or_default();
+    match k8s_list_pods(&connection, &namespace, &label_selector).await {
+        Ok(items) => Json(json!({ "namespace": namespace, "items": items })).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn delete_pod(
@@ -2586,283 +2537,943 @@ async fn delete_pod(
     headers: HeaderMap,
     Path((cluster_id, pod_name)): Path<(i64, String)>,
     Query(query): Query<NamespaceQuery>,
+    body_bytes: Bytes,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let body = match parse_optional_json_body(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, body.as_ref()) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.delete", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err((status, message)) = connection
-        .delete_json(&format!("/api/v1/namespaces/{namespace}/pods/{pod_name}"))
-        .await
+    let requested_ns = read_string_from_body_or_query(
+        body.as_ref(),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
     {
         return error_response(status, message);
     }
+    let confirm_name = read_string_from_body_or_query(
+        body.as_ref(),
+        query.confirm_name.as_deref(),
+        "confirm_name",
+    )
+    .unwrap_or("");
+    if let Err((status, message)) =
+        assert_production_confirmation(&cluster, &pod_name, confirm_name)
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let result = match k8s_delete_pod(&connection, &namespace, &pod_name).await {
+        Ok(deleted) => deleted,
+        Err((status, message)) => return error_response(status, message),
+    };
     state
         .record_audit(
             Some(&cluster),
-            None,
-            caller_user_id(&headers),
+            project_id,
+            Some(caller.id),
             "console",
+            None,
             &namespace,
             "Pod",
             &pod_name,
             "pod.delete",
-            &format!("删除 Pod {pod_name}"),
+            &format!("删除/重建 Pod {pod_name}"),
             "",
             "",
             true,
             "",
         )
         .await;
-    Json(json!({ "deleted": true, "pod": pod_name, "namespace": namespace })).into_response()
+    Json(result).into_response()
 }
 
 async fn get_pod_logs(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path((cluster_id, pod_name)): Path<(i64, String)>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.logs", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let tail_lines = query.tail_lines.unwrap_or(200).clamp(1, 5000);
-    let mut path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}/log?tailLines={tail_lines}");
-    if let Some(container) = query.container.filter(|value| !value.trim().is_empty()) {
-        path.push_str(&format!("&container={container}"));
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
     }
-    if matches!(
-        query.previous.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes"
-    ) {
-        path.push_str("&previous=true");
-    }
-    match connection.get_text(&path).await {
-        Ok(logs) => Json(json!({ "pod": pod_name, "namespace": namespace, "logs": logs }))
-            .into_response(),
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let container = query.container.unwrap_or_default().trim().to_string();
+    let tail_lines = query.tail_lines.unwrap_or(200);
+    let previous = parse_query_bool(query.previous.as_deref(), false);
+    let timestamps = parse_query_bool(query.timestamps.as_deref(), true);
+    match k8s_get_pod_logs(
+        &connection,
+        &namespace,
+        &pod_name,
+        &container,
+        tail_lines,
+        previous,
+        timestamps,
+    )
+    .await
+    {
+        Ok(logs) => Json(json!({
+            "pod": pod_name,
+            "namespace": namespace,
+            "container": container,
+            "logs": logs
+        }))
+        .into_response(),
         Err((status, message)) => error_response(status, message),
     }
 }
 
-async fn stream_pod_logs(
-    Path((_cluster_id, pod_name)): Path<(i64, String)>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    let stream = futures::stream::iter(vec![
-        Ok(Event::default().data(json!({ "pod": pod_name, "line": "connected" }).to_string())),
-        Ok(Event::default().event("done").data("{}")),
-    ]);
-    Sse::new(stream).keep_alive(KeepAlive::default())
+async fn stream_pod_logs_get(
+    State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
+    Path((cluster_id, pod_name)): Path<(i64, String)>,
+    Query(query): Query<NamespaceQuery>,
+) -> Response {
+    stream_pod_logs_common(state, headers, cluster_id, pod_name, query, None).await
+}
+
+async fn stream_pod_logs_post(
+    State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
+    Path((cluster_id, pod_name)): Path<(i64, String)>,
+    Query(query): Query<NamespaceQuery>,
+    body_bytes: Bytes,
+) -> Response {
+    let body = match parse_optional_json_body(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err((status, message)) => return error_response(status, message),
+    };
+    stream_pod_logs_common(state, headers, cluster_id, pod_name, query, body).await
+}
+
+fn read_stream_bool(body: Option<&Value>, query_value: Option<&str>, key: &str, default_value: bool) -> bool {
+    if let Some(raw) = body.and_then(|value| value.get(key)).filter(|value| !value.is_null()) {
+        if let Some(flag) = raw.as_bool() {
+            return flag;
+        }
+        if let Some(text) = raw.as_str() {
+            return parse_query_bool(Some(text), default_value);
+        }
+        if let Some(number) = raw.as_i64() {
+            return number != 0;
+        }
+    }
+    parse_query_bool(query_value, default_value)
+}
+
+async fn stream_pod_logs_common(
+    state: Arc<K8sPluginState>,
+    headers: HeaderMap,
+    cluster_id: i64,
+    pod_name: String,
+    query: NamespaceQuery,
+    body: Option<Value>,
+) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, body.as_ref()) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.logs", project_id).await
+    {
+        return error_response(status, message);
+    }
+    let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
+        Ok(record) => record,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let requested_ns = body
+        .as_ref()
+        .and_then(|value| value.get("namespace"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            query
+                .namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    let effective_namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &effective_namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+
+    let container = body
+        .as_ref()
+        .and_then(|value| value.get("container"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            query
+                .container
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let tail_lines = body
+        .as_ref()
+        .and_then(|value| value.get("tail_lines"))
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .or(query.tail_lines)
+        .unwrap_or(200)
+        .clamp(1, 5000);
+    let previous = read_stream_bool(body.as_ref(), query.previous.as_deref(), "previous", false);
+    let timestamps =
+        read_stream_bool(body.as_ref(), query.timestamps.as_deref(), "timestamps", true);
+    let follow = read_stream_bool(body.as_ref(), query.follow.as_deref(), "follow", true);
+
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let upstream_response = match connection
+        .open_pod_log_stream(
+            &effective_namespace,
+            &pod_name,
+            &container,
+            tail_lines,
+            previous,
+            timestamps,
+            follow,
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err((status, message)) => return error_response(status, message),
+    };
+
+    let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(256);
+    let cluster_slug = cluster.slug.clone();
+    let ready_namespace = effective_namespace.clone();
+    let ready_pod = pod_name.clone();
+    let ready_container = container.clone();
+
+    tokio::spawn(async move {
+        let ready_event = Event::default().event("ready").data(
+            json!({
+                "cluster": cluster_slug,
+                "namespace": ready_namespace,
+                "pod": ready_pod,
+                "container": ready_container
+            })
+            .to_string(),
+        );
+        if sender.send(Ok(ready_event)).await.is_err() {
+            return;
+        }
+
+        let mut byte_stream = upstream_response.bytes_stream();
+        let mut pending_bytes: Vec<u8> = Vec::new();
+        let mut line_number: u64 = 0;
+
+        while let Some(chunk_result) = byte_stream.next().await {
+            match chunk_result {
+                Ok(chunk) => {
+                    pending_bytes.extend_from_slice(&chunk);
+                    while let Some(newline_pos) =
+                        pending_bytes.iter().position(|&byte| byte == b'\n')
+                    {
+                        let mut line_bytes: Vec<u8> = pending_bytes.drain(..=newline_pos).collect();
+                        line_bytes.pop();
+                        if line_bytes.last() == Some(&b'\r') {
+                            line_bytes.pop();
+                        }
+                        let line_text = String::from_utf8_lossy(&line_bytes).into_owned();
+                        line_number += 1;
+                        let event = Event::default().event("log").data(
+                            json!({ "seq": line_number, "line": line_text }).to_string(),
+                        );
+                        if sender.send(Ok(event)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    let error_event = Event::default().event("error").data(
+                        json!({ "detail": format!("日志流读取中断：{error}") }).to_string(),
+                    );
+                    let _ = sender.send(Ok(error_event)).await;
+                    break;
+                }
+            }
+        }
+
+        if !pending_bytes.is_empty() {
+            if pending_bytes.last() == Some(&b'\r') {
+                pending_bytes.pop();
+            }
+            let tail_text = String::from_utf8_lossy(&pending_bytes).into_owned();
+            line_number += 1;
+            let event = Event::default()
+                .event("log")
+                .data(json!({ "seq": line_number, "line": tail_text }).to_string());
+            let _ = sender.send(Ok(event)).await;
+        }
+
+        let done_event = Event::default()
+            .event("done")
+            .data(json!({ "pod": ready_pod }).to_string());
+        let _ = sender.send(Ok(done_event)).await;
+    });
+
+    let event_stream = futures::stream::unfold(receiver, |mut channel| async move {
+        channel.recv().await.map(|item| (item, channel))
+    });
+    let sse = Sse::new(event_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"));
+    let mut response = sse.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
 }
 
 async fn list_jobs(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let jobs = connection
-        .get_json(&format!("/apis/batch/v1/namespaces/{namespace}/jobs"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").cloned())
-        .unwrap_or_else(|| json!([]));
-    let cronjobs = connection
-        .get_json(&format!("/apis/batch/v1/namespaces/{namespace}/cronjobs"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").cloned())
-        .unwrap_or_else(|| json!([]));
-    Json(json!({ "namespace": namespace, "jobs": jobs, "cronjobs": cronjobs, "items": jobs }))
-        .into_response()
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let jobs = match k8s_list_jobs(&connection, &namespace).await {
+        Ok(items) => items,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let cronjobs = match list_cronjobs(&connection, &namespace).await {
+        Ok(items) => items,
+        Err((status, message)) => return error_response(status, message),
+    };
+    Json(json!({
+        "namespace": namespace,
+        "jobs": jobs,
+        "cronjobs": cronjobs
+    }))
+    .into_response()
 }
 
 async fn create_job(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
+    Query(query): Query<NamespaceQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let _cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, Some(&payload)) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.operate", project_id).await
+    {
+        return error_response(status, message);
+    }
+    let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    (StatusCode::CREATED, Json(payload)).into_response()
+    let requested_ns = read_string_from_body_or_query(
+        Some(&payload),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+
+    let command = match parse_component_string_list(payload.get("command")) {
+        Ok(list) => list,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let args = match parse_component_string_list(payload.get("args")) {
+        Ok(list) => list,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let options = RunJobOptions {
+        job_prefix: payload
+            .get("job_prefix")
+            .or_else(|| payload.get("job_name"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("tasknexus-job")
+            .to_string(),
+        manifest_yaml: payload
+            .get("manifest_yaml")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        source_deployment_name: payload
+            .get("source_deployment")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        source_container: payload
+            .get("source_container")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        image: payload
+            .get("image")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        command,
+        args,
+        run_mode: payload
+            .get("run_mode")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("auto")
+            .to_string(),
+        watch_hash: payload
+            .get("watch_hash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        state_annotation: payload
+            .get("state_annotation")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        backoff_limit: payload
+            .get("backoff_limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(1),
+        ttl_seconds_after_finished: payload
+            .get("ttl_seconds_after_finished")
+            .and_then(Value::as_i64)
+            .unwrap_or(3600),
+        wait_timeout: payload
+            .get("wait_timeout")
+            .and_then(Value::as_i64)
+            .unwrap_or(300)
+            .max(10) as u64,
+    };
+
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match run_job(&connection, &namespace, options).await {
+        Ok(result) => {
+            let job_name = result["job_name"].as_str().unwrap_or("");
+            let status_text = result["status"].as_str().unwrap_or("succeeded");
+            state
+                .record_audit(
+                    Some(&cluster),
+                    project_id,
+                    Some(caller.id),
+                    "console",
+                    None,
+                    &namespace,
+                    "Job",
+                    job_name,
+                    "job.run",
+                    &format!("执行一次性 Job（状态：{status_text}）"),
+                    "",
+                    "",
+                    true,
+                    "",
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn trigger_cronjob(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path((cluster_id, name)): Path<(i64, String)>,
+    Query(query): Query<NamespaceQuery>,
+    body_bytes: Bytes,
 ) -> Response {
-    let _cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let body = match parse_optional_json_body(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, body.as_ref()) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.operate", project_id).await
+    {
+        return error_response(status, message);
+    }
+    let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    Json(json!({ "triggered": true, "cronjob": name })).into_response()
+    let requested_ns = read_string_from_body_or_query(
+        body.as_ref(),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match k8s_trigger_cronjob(&connection, &namespace, &name).await {
+        Ok(result) => {
+            let job_name = result["job_name"].as_str().unwrap_or("");
+            state
+                .record_audit(
+                    Some(&cluster),
+                    project_id,
+                    Some(caller.id),
+                    "console",
+                    None,
+                    &namespace,
+                    "CronJob",
+                    &name,
+                    "cronjob.trigger",
+                    &format!("手动触发 CronJob {name}，创建 Job {job_name}"),
+                    "",
+                    "",
+                    true,
+                    "",
+                )
+                .await;
+            (StatusCode::CREATED, Json(result)).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn list_network(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let services = connection
-        .get_json(&format!("/api/v1/namespaces/{namespace}/services"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").cloned())
-        .unwrap_or_else(|| json!([]));
-    let ingresses = connection
-        .get_json(&format!(
-            "/apis/networking.k8s.io/v1/namespaces/{namespace}/ingresses"
-        ))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").cloned())
-        .unwrap_or_else(|| json!([]));
-    Json(json!({ "namespace": namespace, "services": services, "ingresses": ingresses }))
-        .into_response()
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let services = match list_services(&connection, &namespace).await {
+        Ok(items) => items,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let ingresses = match list_ingresses(&connection, &namespace).await {
+        Ok(items) => items,
+        Err((status, message)) => return error_response(status, message),
+    };
+    Json(json!({
+        "namespace": namespace,
+        "services": services,
+        "ingresses": ingresses
+    }))
+    .into_response()
 }
 
 async fn list_configs(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let configmaps = connection
-        .get_json(&format!("/api/v1/namespaces/{namespace}/configmaps"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").cloned())
-        .unwrap_or_else(|| json!([]));
-    let reveal = matches!(
-        query
-            .reveal_secrets
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
-    let secrets: Vec<Value> = connection
-        .get_json(&format!("/api/v1/namespaces/{namespace}/secrets"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mut secret| {
-            if !reveal {
-                if let Some(data_map) = secret.get_mut("data").and_then(Value::as_object_mut) {
-                    for value in data_map.values_mut() {
-                        *value = Value::String("***".to_string());
-                    }
-                }
-            }
-            secret
-        })
-        .collect();
-    Json(json!({ "namespace": namespace, "configmaps": configmaps, "secrets": secrets }))
-        .into_response()
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let reveal = parse_query_bool(query.reveal_secrets.as_deref(), false);
+    if reveal {
+        if let Err((status, message)) =
+            require_k8s_permission(&state.pool, &caller, "k8s.apply", project_id).await
+        {
+            return error_response(status, message);
+        }
+        state
+            .record_audit(
+                Some(&cluster),
+                project_id,
+                Some(caller.id),
+                "console",
+                None,
+                &namespace,
+                "Secret",
+                "*",
+                "secret.reveal",
+                &format!("明文查看命名空间 {namespace} 下的 Secret 键值"),
+                "",
+                "",
+                true,
+                "",
+            )
+            .await;
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let configmaps = match list_configmaps(&connection, &namespace).await {
+        Ok(items) => items,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let secrets = match list_secrets(&connection, &namespace, reveal).await {
+        Ok(items) => items,
+        Err((status, message)) => return error_response(status, message),
+    };
+    Json(json!({
+        "namespace": namespace,
+        "configmaps": configmaps,
+        "secrets": secrets
+    }))
+    .into_response()
 }
 
 async fn patch_configmap(
     State(state): State<Arc<K8sPluginState>>,
     headers: HeaderMap,
     Path((cluster_id, name)): Path<(i64, String)>,
+    Query(query): Query<NamespaceQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, Some(&payload)) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.apply", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = payload
-        .get("namespace")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(&cluster.default_namespace);
-    let data = match payload.get("data").and_then(Value::as_object) {
-        Some(map) => Value::Object(map.clone()),
-        None => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "ConfigMap data 必须是字符串键值对对象。",
-            );
-        }
+    let requested_ns = read_string_from_body_or_query(
+        Some(&payload),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let Some(data_map) = payload.get("data").and_then(Value::as_object) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "ConfigMap data 必须是字符串键值对对象。",
+        );
     };
+    let mut normalized = BTreeMap::new();
+    for (key, value) in data_map {
+        let text = match value {
+            Value::String(raw) => raw.clone(),
+            other => other.to_string(),
+        };
+        normalized.insert(key.clone(), text);
+    }
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    match connection
-        .patch_json(
-            &format!("/api/v1/namespaces/{namespace}/configmaps/{name}"),
-            "application/strategic-merge-patch+json",
-            &json!({ "data": data }),
-        )
-        .await
-    {
+    match update_configmap(&connection, &namespace, &name, &normalized).await {
         Ok(updated) => {
             state
                 .record_audit(
                     Some(&cluster),
-                    None,
-                    caller_user_id(&headers),
+                    project_id,
+                    Some(caller.id),
                     "console",
-                    namespace,
+                    None,
+                    &namespace,
                     "ConfigMap",
                     &name,
                     "configmap.update",
-                    &format!("更新 ConfigMap {name}"),
+                    &format!("更新 ConfigMap {name}（{} 个键）", normalized.len()),
                     "",
                     "",
                     true,
@@ -2877,77 +3488,255 @@ async fn patch_configmap(
 
 async fn list_events(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
-    let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
         Err((status, message)) => return error_response(status, message),
     };
-    let involved_filter = query.involved_name.unwrap_or_default().trim().to_string();
-    let items: Vec<Value> = connection
-        .get_json(&format!("/api/v1/namespaces/{namespace}/events"))
-        .await
-        .ok()
-        .and_then(|data| data.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|event| {
-            involved_filter.is_empty()
-                || event.pointer("/involvedObject/name").and_then(Value::as_str)
-                    == Some(involved_filter.as_str())
-        })
-        .collect();
-    Json(json!({ "namespace": namespace, "items": items })).into_response()
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let involved_name = query.involved_name.unwrap_or_default();
+    match k8s_list_events(&connection, &namespace, &involved_name).await {
+        Ok(items) => Json(json!({ "namespace": namespace, "items": items })).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn get_yaml(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
     Query(query): Query<NamespaceQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let namespace = query
-        .namespace
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| cluster.default_namespace.clone());
+    let namespace = match resolve_effective_namespace(
+        &state.pool,
+        &cluster,
+        query.namespace.as_deref(),
+        project_id,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
     let kind = query.kind.unwrap_or_default();
     let name = query.name.unwrap_or_default();
     let connection = match state.build_k8s_connection(&cluster).await {
-        Ok(conn) => conn,
+        Ok(connection) => connection,
         Err((status, message)) => return error_response(status, message),
     };
-    let path = workload_api_path(&namespace, &kind, &name);
-    let yaml_text = match connection.get_json(&path).await {
-        Ok(raw) => serde_yaml::to_string(&raw).unwrap_or_default(),
-        Err((status, message)) => return error_response(status, message),
-    };
-    Json(json!({ "kind": kind, "name": name, "namespace": namespace, "yaml": yaml_text }))
-        .into_response()
+    match get_resource_yaml(
+        &connection,
+        &namespace,
+        query.api_version.as_deref(),
+        &kind,
+        &name,
+    )
+    .await
+    {
+        Ok(yaml_text) => Json(json!({
+            "kind": kind,
+            "name": name,
+            "namespace": namespace,
+            "yaml": yaml_text
+        }))
+        .into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn apply_yaml(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(cluster_id): Path<i64>,
+    Query(query): Query<NamespaceQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let _cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, Some(&payload)) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let required_action = if dry_run { "k8s.view" } else { "k8s.apply" };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, required_action, project_id).await
+    {
+        return error_response(status, message);
+    }
+    let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let dry_run = payload.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    Json(json!({ "dry_run": dry_run, "results": [] })).into_response()
+    let requested_ns = read_string_from_body_or_query(
+        Some(&payload),
+        query.namespace.as_deref(),
+        "namespace",
+    );
+    let namespace =
+        match resolve_effective_namespace(&state.pool, &cluster, requested_ns, project_id).await {
+            Ok(resolved) => resolved,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if let Err((status, message)) = assert_namespace_allowed(
+        &state.pool,
+        Some(&caller),
+        &cluster,
+        &namespace,
+        project_id,
+        false,
+        false,
+    )
+    .await
+    {
+        return error_response(status, message);
+    }
+    let manifest_yaml = payload
+        .get("yaml")
+        .or_else(|| payload.get("manifest_yaml"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let documents = match parse_yaml_documents(manifest_yaml) {
+        Ok(docs) => docs,
+        Err((status, message)) => return error_response(status, message),
+    };
+    for document in &documents {
+        if let Some(doc_namespace) = document
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if let Err((status, message)) = assert_namespace_allowed(
+                &state.pool,
+                Some(&caller),
+                &cluster,
+                doc_namespace,
+                project_id,
+                false,
+                false,
+            )
+            .await
+            {
+                return error_response(status, message);
+            }
+        }
+    }
+    let connection = match state.build_k8s_connection(&cluster).await {
+        Ok(connection) => connection,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let results = match apply_manifest_yaml(&connection, &namespace, manifest_yaml, dry_run).await {
+        Ok(items) => items,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if !dry_run {
+        for item in &results {
+            let operation = item["operation"].as_str().unwrap_or("update");
+            let item_kind = item["kind"].as_str().unwrap_or("");
+            let item_name = item["name"].as_str().unwrap_or("");
+            let item_namespace = item["namespace"].as_str().unwrap_or("");
+            let before_yaml = item["before_yaml"].as_str().unwrap_or("");
+            let after_yaml = item["after_yaml"].as_str().unwrap_or("");
+            state
+                .record_audit(
+                    Some(&cluster),
+                    project_id,
+                    Some(caller.id),
+                    "console",
+                    None,
+                    item_namespace,
+                    item_kind,
+                    item_name,
+                    &format!("manifest.{operation}"),
+                    &format!("应用 YAML（{operation}）{item_kind}/{item_name}"),
+                    before_yaml,
+                    after_yaml,
+                    true,
+                    "",
+                )
+                .await;
+        }
+    }
+    Json(json!({ "dry_run": dry_run, "results": results })).into_response()
 }
 
 fn format_sync_source_row(row: &sqlx::postgres::PgRow) -> Value {
@@ -2979,7 +3768,7 @@ fn format_sync_source_row(row: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
-async fn fetch_sync_source_json(
+pub async fn fetch_sync_source_json(
     pool: &PgPool,
     source_id: i64,
 ) -> Result<Value, (StatusCode, String)> {
@@ -2997,12 +3786,29 @@ async fn fetch_sync_source_json(
     .bind(source_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询 GitLab 同步源失败：{error}")))?
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询 GitLab 同步源失败：{error}"),
+        )
+    })?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "指定的 GitLab 同步源不存在。".to_string()))?;
     Ok(format_sync_source_row(&row))
 }
 
-async fn list_sync_sources(State(state): State<Arc<K8sPluginState>>) -> Response {
+async fn list_sync_sources(
+    State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
     let rows = match sqlx::query(
         "SELECT s.id::bigint AS id, s.name, s.slug, s.gitlab_base_url, s.repository_path,
                 s.branch, s.file_path, s.encrypted_access_token, s.verify_ssl, s.context_include,
@@ -3031,8 +3837,18 @@ async fn list_sync_sources(State(state): State<Arc<K8sPluginState>>) -> Response
 
 async fn get_sync_source(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
     match fetch_sync_source_json(&state.pool, source_id).await {
         Ok(item) => Json(item).into_response(),
         Err((status, message)) => error_response(status, message),
@@ -3085,7 +3901,20 @@ async fn create_sync_source(
     headers: HeaderMap,
     Json(payload): Json<CreateSyncSourcePayload>,
 ) -> Response {
-    let base_url = payload.gitlab_base_url.trim().trim_end_matches('/').to_string();
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+    let base_url = payload
+        .gitlab_base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
     if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -3141,8 +3970,9 @@ async fn create_sync_source(
         .record_audit(
             None,
             None,
-            caller_user_id(&headers),
+            Some(caller.id),
             "console",
+            None,
             "",
             "K8sGitLabSyncSource",
             &slug,
@@ -3167,9 +3997,28 @@ async fn create_sync_source(
 
 async fn update_sync_source(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+    if let Some(base_url) = payload.get("gitlab_base_url").and_then(Value::as_str) {
+        let trimmed = base_url.trim();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "GitLab 地址必须以 http:// 或 https:// 开头。",
+            );
+        }
+    }
     let encrypted_access_token = match payload.get("access_token").and_then(Value::as_str) {
         Some(raw) if !raw.is_empty() => match state.encrypt_secret(raw).await {
             Ok(value) => Some(value),
@@ -3197,7 +4046,12 @@ async fn update_sync_source(
     )
     .bind(source_id)
     .bind(payload.get("name").and_then(Value::as_str))
-    .bind(payload.get("gitlab_base_url").and_then(Value::as_str))
+    .bind(
+        payload
+            .get("gitlab_base_url")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().trim_end_matches('/')),
+    )
     .bind(payload.get("repository_path").and_then(Value::as_str))
     .bind(payload.get("branch").and_then(Value::as_str))
     .bind(payload.get("file_path").and_then(Value::as_str))
@@ -3207,7 +4061,11 @@ async fn update_sync_source(
     .bind(payload.get("context_exclude").cloned())
     .bind(payload.get("missing_context_policy").and_then(Value::as_str))
     .bind(payload.get("auto_test_connection").and_then(Value::as_bool))
-    .bind(payload.get("default_verify_cluster_ssl").and_then(Value::as_bool))
+    .bind(
+        payload
+            .get("default_verify_cluster_ssl")
+            .and_then(Value::as_bool),
+    )
     .bind(payload.get("enabled").and_then(Value::as_bool))
     .execute(&state.pool)
     .await
@@ -3224,47 +4082,110 @@ async fn update_sync_source(
         return error_response(StatusCode::NOT_FOUND, "指定的 GitLab 同步源不存在。");
     }
     match fetch_sync_source_json(&state.pool, source_id).await {
-        Ok(item) => Json(item).into_response(),
+        Ok(item) => {
+            let slug = item["slug"].as_str().unwrap_or("");
+            let name = item["name"].as_str().unwrap_or("");
+            state
+                .record_audit(
+                    None,
+                    None,
+                    Some(caller.id),
+                    "console",
+                    None,
+                    "",
+                    "K8sGitLabSyncSource",
+                    slug,
+                    "gitlab_sync.update",
+                    &format!("更新 GitLab 同步源 {name}"),
+                    "",
+                    "",
+                    true,
+                    "",
+                )
+                .await;
+            Json(item).into_response()
+        }
         Err((status, message)) => error_response(status, message),
     }
 }
 
 async fn delete_sync_source(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
 ) -> Response {
-    let affected = match sqlx::query("DELETE FROM public.k8s_k8sgitlabsyncsource WHERE id = $1")
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+    let existing = match fetch_sync_source_json(&state.pool, source_id).await {
+        Ok(item) => item,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err(error) = sqlx::query("DELETE FROM public.k8s_k8sgitlabsyncsource WHERE id = $1")
         .bind(source_id)
         .execute(&state.pool)
         .await
     {
-        Ok(result) => result.rows_affected(),
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("删除 GitLab 同步源失败：{error}"),
-            );
-        }
-    };
-    if affected == 0 {
-        return error_response(StatusCode::NOT_FOUND, "指定的 GitLab 同步源不存在。");
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("删除 GitLab 同步源失败：{error}"),
+        );
     }
+    state
+        .record_audit(
+            None,
+            None,
+            Some(caller.id),
+            "console",
+            None,
+            "",
+            "K8sGitLabSyncSource",
+            existing["slug"].as_str().unwrap_or(""),
+            "gitlab_sync.delete",
+            &format!("移除 GitLab 同步源 {}", existing["name"].as_str().unwrap_or("")),
+            "",
+            "",
+            true,
+            "",
+        )
+        .await;
     StatusCode::NO_CONTENT.into_response()
 }
 
 async fn trigger_sync_source(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
+    body_bytes: Bytes,
 ) -> Response {
-    let source = match fetch_sync_source_json(&state.pool, source_id).await {
-        Ok(item) => item,
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
         Err((status, message)) => return error_response(status, message),
     };
-    Json(json!({
-        "source": source,
-        "result": { "status": "succeeded", "source_id": source_id }
-    }))
-    .into_response()
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+    let body = match parse_optional_json_body(&body_bytes) {
+        Ok(parsed) => parsed,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let force = body
+        .as_ref()
+        .and_then(|value| value.get("force"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match sync_gitlab_source(&state, source_id, Some(caller.id), force).await {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 fn format_binding_row(row: &sqlx::postgres::PgRow) -> Value {
@@ -3304,7 +4225,12 @@ async fn fetch_binding_json(pool: &PgPool, binding_id: i64) -> Result<Value, (St
     .bind(binding_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询集群绑定失败：{error}")))?
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询集群绑定失败：{error}"),
+        )
+    })?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "项目命名空间授权记录不存在。".to_string()))?;
     Ok(format_binding_row(&row))
 }
@@ -3317,7 +4243,29 @@ struct BindingListQuery {
 
 async fn list_bindings(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Query(query): Query<BindingListQuery>,
+) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
+    query_bindings_response(&state.pool, project_id, query.cluster_id).await
+}
+
+async fn query_bindings_response(
+    pool: &PgPool,
+    project_id: Option<i64>,
+    cluster_id: Option<i64>,
 ) -> Response {
     let rows = match sqlx::query(
         "SELECT b.id::bigint AS id,
@@ -3336,9 +4284,9 @@ async fn list_bindings(
            AND ($2::bigint IS NULL OR b.cluster_id = $2)
          ORDER BY b.project_id ASC, b.cluster_id ASC",
     )
-    .bind(query.project_id)
-    .bind(query.cluster_id)
-    .fetch_all(&state.pool)
+    .bind(project_id)
+    .bind(cluster_id)
+    .fetch_all(pool)
     .await
     {
         Ok(items) => items,
@@ -3368,14 +4316,25 @@ struct CreateBindingPayload {
 
 async fn create_binding(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Json(payload): Json<CreateBindingPayload>,
 ) -> Response {
-    let cleaned: Vec<String> = payload
-        .allowed_namespaces
-        .into_iter()
-        .map(|item| item.trim().to_string())
-        .filter(|item| !item.is_empty())
-        .collect();
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+    let mut cleaned = Vec::new();
+    for item in payload.allowed_namespaces {
+        let trimmed = item.trim().to_string();
+        if !trimmed.is_empty() && !cleaned.contains(&trimmed) {
+            cleaned.push(trimmed);
+        }
+    }
     if cleaned.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -3391,7 +4350,7 @@ async fn create_binding(
     )
     .bind(payload.project)
     .bind(payload.cluster)
-    .bind(json!(cleaned))
+    .bind(json!(&cleaned))
     .bind(payload.default_namespace.trim())
     .bind(payload.allow_exec)
     .bind(payload.allow_ai_write)
@@ -3407,16 +4366,74 @@ async fn create_binding(
         }
     };
     match fetch_binding_json(&state.pool, inserted_id).await {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Ok(item) => {
+            let cluster = fetch_cluster_by_id(&state.pool, payload.cluster).await.ok();
+            let cluster_slug = item["cluster_slug"].as_str().unwrap_or("");
+            let project_name = item["project_name"].as_str().unwrap_or("");
+            state
+                .record_audit(
+                    cluster.as_ref(),
+                    Some(payload.project),
+                    Some(caller.id),
+                    "console",
+                    None,
+                    "",
+                    "K8sProjectNamespaceBinding",
+                    &format!("{}:{cluster_slug}", payload.project),
+                    "binding.create",
+                    &format!(
+                        "授权项目 {project_name} 访问命名空间 {}",
+                        cleaned.join(", ")
+                    ),
+                    "",
+                    "",
+                    true,
+                    "",
+                )
+                .await;
+            (StatusCode::CREATED, Json(item)).into_response()
+        }
         Err((status, message)) => error_response(status, message),
     }
 }
 
 async fn update_binding(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(binding_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+    let normalized_namespaces = if let Some(raw_ns) = payload.get("allowed_namespaces") {
+        let Some(items) = raw_ns.as_array() else {
+            return error_response(StatusCode::BAD_REQUEST, "允许的命名空间列表必须是数组。");
+        };
+        let mut cleaned = Vec::new();
+        for item in items {
+            let trimmed = item.as_str().unwrap_or("").trim().to_string();
+            if !trimmed.is_empty() && !cleaned.contains(&trimmed) {
+                cleaned.push(trimmed);
+            }
+        }
+        if cleaned.is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "请至少授权一个命名空间或匹配前缀。",
+            );
+        }
+        Some(json!(cleaned))
+    } else {
+        None
+    };
+
     let affected = match sqlx::query(
         "UPDATE public.k8s_k8sprojectnamespacebinding
          SET allowed_namespaces = COALESCE($2, allowed_namespaces),
@@ -3427,7 +4444,7 @@ async fn update_binding(
          WHERE id = $1",
     )
     .bind(binding_id)
-    .bind(payload.get("allowed_namespaces").cloned())
+    .bind(normalized_namespaces)
     .bind(payload.get("default_namespace").and_then(Value::as_str))
     .bind(payload.get("allow_exec").and_then(Value::as_bool))
     .bind(payload.get("allow_ai_write").and_then(Value::as_bool))
@@ -3446,54 +4463,148 @@ async fn update_binding(
         return error_response(StatusCode::NOT_FOUND, "项目命名空间授权记录不存在。");
     }
     match fetch_binding_json(&state.pool, binding_id).await {
-        Ok(item) => Json(item).into_response(),
+        Ok(item) => {
+            let project_id = item["project"].as_i64();
+            let cluster_id = item["cluster"].as_i64().unwrap_or_default();
+            let cluster = fetch_cluster_by_id(&state.pool, cluster_id).await.ok();
+            let namespaces: Vec<String> = item["allowed_namespaces"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            state
+                .record_audit(
+                    cluster.as_ref(),
+                    project_id,
+                    Some(caller.id),
+                    "console",
+                    None,
+                    "",
+                    "K8sProjectNamespaceBinding",
+                    &format!(
+                        "{}:{}",
+                        project_id.unwrap_or_default(),
+                        item["cluster_slug"].as_str().unwrap_or("")
+                    ),
+                    "binding.update",
+                    &format!(
+                        "更新项目 {} 命名空间授权为 {}",
+                        item["project_name"].as_str().unwrap_or(""),
+                        namespaces.join(", ")
+                    ),
+                    "",
+                    "",
+                    true,
+                    "",
+                )
+                .await;
+            Json(item).into_response()
+        }
         Err((status, message)) => error_response(status, message),
     }
 }
 
 async fn delete_binding(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(binding_id): Path<i64>,
 ) -> Response {
-    let affected =
-        match sqlx::query("DELETE FROM public.k8s_k8sprojectnamespacebinding WHERE id = $1")
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
+    let existing = match fetch_binding_json(&state.pool, binding_id).await {
+        Ok(item) => item,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err(error) =
+        sqlx::query("DELETE FROM public.k8s_k8sprojectnamespacebinding WHERE id = $1")
             .bind(binding_id)
             .execute(&state.pool)
             .await
-        {
-            Ok(result) => result.rows_affected(),
-            Err(error) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("删除 K8s 项目绑定失败：{error}"),
-                );
-            }
-        };
-    if affected == 0 {
-        return error_response(StatusCode::NOT_FOUND, "项目命名空间授权记录不存在。");
+    {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("删除 K8s 项目绑定失败：{error}"),
+        );
     }
+    let project_id = existing["project"].as_i64();
+    let cluster_id = existing["cluster"].as_i64().unwrap_or_default();
+    let cluster = fetch_cluster_by_id(&state.pool, cluster_id).await.ok();
+    state
+        .record_audit(
+            cluster.as_ref(),
+            project_id,
+            Some(caller.id),
+            "console",
+            None,
+            "",
+            "K8sProjectNamespaceBinding",
+            &format!(
+                "{}:{}",
+                project_id.unwrap_or_default(),
+                existing["cluster_slug"].as_str().unwrap_or("")
+            ),
+            "binding.delete",
+            &format!(
+                "撤销项目 {} 对集群 {} 的访问授权",
+                existing["project_name"].as_str().unwrap_or(""),
+                existing["cluster_name"].as_str().unwrap_or("")
+            ),
+            "",
+            "",
+            true,
+            "",
+        )
+        .await;
     StatusCode::NO_CONTENT.into_response()
 }
 
 async fn list_project_bindings(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(project_id): Path<i64>,
 ) -> Response {
-    list_bindings(
-        State(state),
-        Query(BindingListQuery {
-            project_id: Some(project_id),
-            cluster_id: None,
-        }),
-    )
-    .await
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", Some(project_id)).await
+    {
+        return error_response(status, message);
+    }
+    query_bindings_response(&state.pool, Some(project_id), None).await
 }
 
 async fn replace_project_bindings(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Path(project_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) = verify_project_exists(&state.pool, project_id).await {
+        return error_response(status, message);
+    }
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
+    {
+        return error_response(status, message);
+    }
     let Some(raw_items) = payload.get("bindings").and_then(Value::as_array) else {
         return error_response(StatusCode::BAD_REQUEST, "请求体必须包含 bindings 数组。");
     };
@@ -3502,15 +4613,35 @@ async fn replace_project_bindings(
         let Some(cluster_id) = item.get("cluster").and_then(Value::as_i64) else {
             return error_response(StatusCode::BAD_REQUEST, "每条绑定记录必须指定 cluster ID。");
         };
-        let allowed_namespaces = item
+        let allowed_namespaces: Vec<String> = item
             .get("allowed_namespaces")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+            .and_then(Value::as_array)
+            .map(|entries| {
+                let mut deduped = Vec::new();
+                for entry in entries {
+                    let trimmed = entry.as_str().unwrap_or("").trim().to_string();
+                    if !trimmed.is_empty() && !deduped.contains(&trimmed) {
+                        deduped.push(trimmed);
+                    }
+                }
+                deduped
+            })
+            .unwrap_or_default();
+        if allowed_namespaces.is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "请至少授权一个命名空间或匹配前缀。",
+            );
+        }
         let default_namespace = item
             .get("default_namespace")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let allow_exec = item.get("allow_exec").and_then(Value::as_bool).unwrap_or(true);
+            .unwrap_or("")
+            .trim();
+        let allow_exec = item
+            .get("allow_exec")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let allow_ai_write = item
             .get("allow_ai_write")
             .and_then(Value::as_bool)
@@ -3530,7 +4661,7 @@ async fn replace_project_bindings(
         )
         .bind(project_id)
         .bind(cluster_id)
-        .bind(&allowed_namespaces)
+        .bind(json!(&allowed_namespaces))
         .bind(default_namespace)
         .bind(allow_exec)
         .bind(allow_ai_write)
@@ -3555,7 +4686,7 @@ async fn replace_project_bindings(
     .bind(&kept_ids)
     .execute(&state.pool)
     .await;
-    list_project_bindings(State(state), Path(project_id)).await
+    query_bindings_response(&state.pool, Some(project_id), None).await
 }
 
 #[derive(Deserialize, Default)]
@@ -3570,8 +4701,22 @@ struct AuditLogQuery {
 
 async fn list_audit_logs(
     State(state): State<Arc<K8sPluginState>>,
+    headers: HeaderMap,
     Query(query): Query<AuditLogQuery>,
 ) -> Response {
+    let caller = match authenticate_request(&state.pool, &headers).await {
+        Ok(authenticated) => authenticated,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match parse_optional_project_id(query.project_id, None) {
+        Ok(resolved) => resolved,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        require_k8s_permission(&state.pool, &caller, "k8s.view", project_id).await
+    {
+        return error_response(status, message);
+    }
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * page_size;
@@ -3594,7 +4739,7 @@ async fn list_audit_logs(
            AND ($3::text IS NULL OR namespace = $3)
            AND ($4::text IS NULL OR action ILIKE '%' || $4 || '%')",
     )
-    .bind(query.project_id)
+    .bind(project_id)
     .bind(query.cluster_id)
     .bind(namespace_filter)
     .bind(action_filter)
@@ -3633,7 +4778,7 @@ async fn list_audit_logs(
          ORDER BY l.created_at DESC, l.id DESC
          LIMIT $5 OFFSET $6",
     )
-    .bind(query.project_id)
+    .bind(project_id)
     .bind(query.cluster_id)
     .bind(namespace_filter)
     .bind(action_filter)
@@ -3711,429 +4856,4 @@ async fn list_audit_logs(
         "results": results
     }))
     .into_response()
-}
-
-async fn internal_execute_component(
-    Path(component_code): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let inputs = body.get("inputs").cloned().unwrap_or_else(|| json!({}));
-    match component_code.as_str() {
-        "k8s_set_image" => {
-            let container = inputs
-                .get("container")
-                .and_then(Value::as_str)
-                .unwrap_or("app");
-            let image = inputs.get("image").and_then(Value::as_str).unwrap_or("");
-            match build_strategic_merge_image_patch(container, image) {
-                Ok(patch) => Json(json!({ "patch": patch, "updated_image": image })).into_response(),
-                Err(message) => error_response(StatusCode::BAD_REQUEST, message),
-            }
-        }
-        "k8s_rollout" | "k8s_run_job" | "k8s_apply_manifest" | "k8s_wait_ready" => {
-            Json(json!({ "ok": true, "component": component_code, "inputs": inputs })).into_response()
-        }
-        other => error_response(
-            StatusCode::NOT_FOUND,
-            format!("未知 Kubernetes 组件：{other}"),
-        ),
-    }
-}
-
-async fn internal_call_mcp(
-    State(state): State<Arc<K8sPluginState>>,
-    headers: HeaderMap,
-    Path(tool_name): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    match tool_name.as_str() {
-        "k8s_list_clusters" => {
-            list_clusters(
-                State(state),
-                headers,
-                Query(ClusterListQuery {
-                    project_id: arguments.get("project_id").and_then(Value::as_i64),
-                }),
-            )
-            .await
-        }
-        "k8s_list_namespaces" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            list_namespaces(State(state), Path(cluster.id)).await
-        }
-        "k8s_list_workloads" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            list_workloads(
-                State(state),
-                Path(cluster.id),
-                Query(NamespaceQuery {
-                    namespace: arguments
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    kind: arguments
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        "k8s_list_pods" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            list_pods(
-                State(state),
-                Path(cluster.id),
-                Query(NamespaceQuery {
-                    namespace: arguments
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    label_selector: arguments
-                        .get("label_selector")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        "k8s_get_pod_logs" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let pod_name = arguments
-                .get("pod_name")
-                .or_else(|| arguments.get("pod"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            get_pod_logs(
-                State(state),
-                Path((cluster.id, pod_name)),
-                Query(NamespaceQuery {
-                    namespace: arguments
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    container: arguments
-                        .get("container")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    tail_lines: arguments.get("tail_lines").and_then(Value::as_i64),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        "k8s_diagnose_workload" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let kind = arguments
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("Deployment")
-                .to_string();
-            let name = arguments
-                .get("workload")
-                .or_else(|| arguments.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            diagnose_workload(
-                State(state),
-                Path((cluster.id, kind, name)),
-                Query(NamespaceQuery {
-                    namespace: arguments
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        "k8s_rollout_restart" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let kind = arguments
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("Deployment")
-                .to_string();
-            let name = arguments
-                .get("name")
-                .or_else(|| arguments.get("workload"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            restart_workload(State(state), headers, Path((cluster.id, kind, name)), Json(arguments))
-                .await
-        }
-        "k8s_scale_workload" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let kind = arguments
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("Deployment")
-                .to_string();
-            let name = arguments
-                .get("name")
-                .or_else(|| arguments.get("workload"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let replicas = arguments.get("replicas").and_then(Value::as_u64).unwrap_or(1) as u32;
-            let namespace = arguments
-                .get("namespace")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            scale_workload(
-                State(state),
-                headers,
-                Path((cluster.id, kind, name)),
-                Json(ScaleBody {
-                    namespace,
-                    replicas,
-                }),
-            )
-            .await
-        }
-        "k8s_describe_resource" => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &arguments).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let kind = arguments
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("Deployment")
-                .to_string();
-            let name = arguments
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            get_workload(
-                State(state),
-                Path((cluster.id, kind, name)),
-                Query(NamespaceQuery {
-                    namespace: arguments
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        other => error_response(
-            StatusCode::NOT_FOUND,
-            format!("未知 Kubernetes MCP 工具：{other}"),
-        ),
-    }
-}
-
-async fn internal_call_service(
-    State(state): State<Arc<K8sPluginState>>,
-    headers: HeaderMap,
-    Path(service_name): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
-    match (service_name.as_str(), method) {
-        ("k8s.clusters", "list_clusters") => {
-            list_clusters(
-                State(state),
-                headers,
-                Query(ClusterListQuery {
-                    project_id: payload.get("project_id").and_then(Value::as_i64),
-                }),
-            )
-            .await
-        }
-        ("k8s.clusters", "get_cluster") => match fetch_cluster_by_reference(&state.pool, &payload).await {
-            Ok(cluster) => Json(cluster.to_api_json()).into_response(),
-            Err((status, message)) => error_response(status, message),
-        },
-        ("k8s.client", "list_namespaces") => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &payload).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            list_namespaces(State(state), Path(cluster.id)).await
-        }
-        ("k8s.client", "list_pods") => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &payload).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            list_pods(
-                State(state),
-                Path(cluster.id),
-                Query(NamespaceQuery {
-                    namespace: payload
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    label_selector: payload
-                        .get("label_selector")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        ("k8s.client", "pod_logs") => {
-            let cluster = match fetch_cluster_by_reference(&state.pool, &payload).await {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let pod_name = payload
-                .get("pod_name")
-                .or_else(|| payload.get("pod"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            get_pod_logs(
-                State(state),
-                Path((cluster.id, pod_name)),
-                Query(NamespaceQuery {
-                    namespace: payload
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    container: payload
-                        .get("container")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    tail_lines: payload.get("tail_lines").and_then(Value::as_i64),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        ("k8s.client", "delete_namespace") => {
-            let namespace = payload
-                .get("namespace")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if let Ok(cluster) = fetch_cluster_by_reference(&state.pool, &payload).await {
-                if let Ok(connection) = state.build_k8s_connection(&cluster).await {
-                    let _ = connection
-                        .delete_json(&format!("/api/v1/namespaces/{namespace}"))
-                        .await;
-                }
-            }
-            Json(json!({ "ok": true, "deleted_namespace": namespace })).into_response()
-        }
-        _ => error_response(
-            StatusCode::NOT_FOUND,
-            format!("未知 Kubernetes 跨插件服务调用：{service_name}.{method}"),
-        ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builds_patches_parses_kubeconfig_and_diagnoses_pods() {
-        let patch = build_strategic_merge_image_patch("api-server", "ghcr.io/org/api:v2").unwrap();
-        assert_eq!(
-            patch["spec"]["template"]["spec"]["containers"][0]["image"],
-            json!("ghcr.io/org/api:v2")
-        );
-        assert!(build_strategic_merge_image_patch("Bad_Name", "nginx").is_err());
-
-        let kubeconfig = r#"
-current-context: prod
-clusters:
-  - name: prod-cluster
-    cluster:
-      server: https://k8s.example.com:6443
-contexts:
-  - name: prod
-    context:
-      cluster: prod-cluster
-"#;
-        let parsed = parse_kubeconfig_yaml(kubeconfig).unwrap();
-        assert_eq!(parsed["current_context"], json!("prod"));
-        assert_eq!(parsed["api_server"], json!("https://k8s.example.com:6443"));
-        assert_eq!(
-            parsed["contexts"][0]["api_server"],
-            json!("https://k8s.example.com:6443")
-        );
-        assert!(!assess_pod_health("CrashLoopBackOff", 6, 0, 1).healthy);
-    }
-
-    #[test]
-    fn serializes_cluster_with_secret_flags_only() {
-        let now = Utc::now();
-        let cluster = K8sClusterRow {
-            id: 1,
-            name: "internal".to_string(),
-            slug: "internal".to_string(),
-            environment: String::new(),
-            auth_type: "kubeconfig".to_string(),
-            api_server: "https://192.168.110.212:6443".to_string(),
-            kube_context: "internal".to_string(),
-            encrypted_kubeconfig: "enc::kubeconfig".to_string(),
-            encrypted_token: String::new(),
-            encrypted_ca_cert: String::new(),
-            verify_ssl: true,
-            default_namespace: "feature-one".to_string(),
-            require_prod_confirm: true,
-            allow_ai_write: false,
-            is_default: true,
-            enabled: true,
-            description: String::new(),
-            last_version: "v1.35.0".to_string(),
-            last_node_count: 2,
-            last_latency_ms: Some(9),
-            last_checked_at: Some(now),
-            project_binding_count: 0,
-            sync_source_id: Some(1),
-            sync_source_name: "GEM 发布集群配置".to_string(),
-            synced_context: "internal".to_string(),
-            last_synced_at: Some(now),
-            created_at: now,
-            updated_at: now,
-        };
-        let payload = cluster.to_api_json();
-        assert_eq!(payload["has_kubeconfig"], json!(true));
-        assert_eq!(payload["has_token"], json!(false));
-        assert_eq!(payload["has_ca_cert"], json!(false));
-        assert_eq!(payload["sync_source"], json!(1));
-        assert_eq!(payload["sync_source_name"], json!("GEM 发布集群配置"));
-        assert!(payload.get("encrypted_kubeconfig").is_none());
-        assert!(payload.get("kubeconfig").is_none());
-        assert!(payload.get("token").is_none());
-    }
 }

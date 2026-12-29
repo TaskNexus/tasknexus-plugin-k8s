@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use axum::ServiceExt;
 use sqlx::postgres::PgPoolOptions;
-use tasknexus_plugin_k8s::{K8sPluginState, build_service};
+use tasknexus_plugin_k8s::{K8sPluginState, build_service, ensure_rustls_crypto_provider};
 use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ensure_rustls_crypto_provider();
     tracing_subscriber::fmt().init();
     let bind_address: SocketAddr = std::env::var("PLUGIN_BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:18104".to_string())
