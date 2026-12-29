@@ -2065,6 +2065,8 @@ async fn cluster_overview(
             .unwrap_or("")
             .cmp(left["last_timestamp"].as_str().unwrap_or(""))
     });
+    let warning_event_count = warning_events.len();
+    let recent_warnings: Vec<Value> = warning_events.iter().take(10).cloned().collect();
     warning_events.truncate(20);
     let recent_change_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM public.k8s_k8sauditlog WHERE cluster_id = $1 AND namespace = $2",
@@ -2084,6 +2086,8 @@ async fn cluster_overview(
         "pod_total": serialized_pods.len(),
         "pod_ready": pod_ready,
         "abnormal_pods": abnormal_pods,
+        "warning_event_count": warning_event_count,
+        "recent_warnings": recent_warnings,
         "warning_events": warning_events,
         "recent_change_count": recent_change_count
     }))
