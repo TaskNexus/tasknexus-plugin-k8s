@@ -1,7 +1,7 @@
 {
   "id": "k8s",
   "name": "Kubernetes",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "企业级 Kubernetes 多集群管理、项目命名空间隔离、工作负载与实时排障（SSE 日志 / Web Exec 终端）、CI/CD 工作流原生组件与 AI MCP 运维诊断插件。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-k8s",
@@ -21,12 +21,171 @@
     "entry": "tasknexus_k8s.plugin:K8sPlugin",
     "app_label": "k8s",
     "python_path": "backend",
-    "requirements": "backend/requirements.txt"
+    "requirements": "backend/requirements.txt",
+    "binary": "bin/tasknexus-plugin-k8s-worker"
   },
   "frontend": {
     "entry": "frontend/dist/index.js",
     "styles": [
       "frontend/dist/style.css"
     ]
-  }
+  },
+  "runtime": "http_worker",
+  "permissions": {
+    "k8s.view": "REPORTER",
+    "k8s.logs": "REPORTER",
+    "k8s.exec": "MAINTAINER",
+    "k8s.operate": "DEVELOPER",
+    "k8s.apply": "MAINTAINER",
+    "k8s.delete": "MAINTAINER",
+    "k8s.manage": "OWNER"
+  },
+  "services": [
+    "k8s.clusters",
+    "k8s.client"
+  ],
+  "api_mounts": [
+    "/api/k8s",
+    "/api/stream/k8s"
+  ],
+  "components": [
+    {
+      "code": "k8s_set_image",
+      "name": "更新容器镜像",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "对工作负载执行 Strategic Merge 镜像更新"
+    },
+    {
+      "code": "k8s_rollout",
+      "name": "工作负载滚动更新",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "执行工作负载重启、回滚或扩缩容"
+    },
+    {
+      "code": "k8s_run_job",
+      "name": "运行一次性 Job",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "提交 Kubernetes Job 并等待完成"
+    },
+    {
+      "code": "k8s_apply_manifest",
+      "name": "应用 YAML 清单",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "向目标集群声明式应用 YAML 资源"
+    },
+    {
+      "code": "k8s_wait_ready",
+      "name": "等待工作负载就绪",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "等待目标工作负载副本全部 Ready"
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "k8s_list_clusters",
+      "description": "列出已配置的 Kubernetes 集群",
+      "input_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "k8s_list_namespaces",
+      "description": "列出集群命名空间",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster"
+        ]
+      }
+    },
+    {
+      "name": "k8s_list_workloads",
+      "description": "列出命名空间内工作负载",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "namespace"
+        ]
+      }
+    },
+    {
+      "name": "k8s_list_pods",
+      "description": "列出命名空间内 Pod 状态",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "namespace"
+        ]
+      }
+    },
+    {
+      "name": "k8s_get_pod_logs",
+      "description": "获取 Pod 容器日志",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "namespace",
+          "pod"
+        ]
+      }
+    },
+    {
+      "name": "k8s_describe_resource",
+      "description": "查询指定资源详情",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "namespace",
+          "kind",
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "k8s_diagnose_workload",
+      "description": "诊断异常工作负载与 Pod 重启原因",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "namespace",
+          "workload"
+        ]
+      }
+    },
+    {
+      "name": "k8s_rollout_restart",
+      "description": "触发工作负载滚动重启",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "namespace",
+          "workload"
+        ]
+      }
+    },
+    {
+      "name": "k8s_scale_workload",
+      "description": "调整工作负载副本数",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "cluster",
+          "namespace",
+          "workload",
+          "replicas"
+        ]
+      }
+    }
+  ]
 }
