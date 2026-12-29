@@ -334,6 +334,7 @@ export type K8sAuditLogItem = {
   project_name: string
   operator: number | null
   operator_name: string
+  operator_avatar_url?: string
   source: string
   task_id: number | null
   namespace: string

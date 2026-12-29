@@ -3,6 +3,7 @@ from __future__ import annotations
 from rest_framework import serializers
 
 from plugin_system.crypto import encrypt_secret
+from plugin_system.sdk.avatars import UserAvatarUrlField
 from users.display import get_user_display_name
 
 from .client import extract_kubeconfig_metadata
@@ -273,6 +274,7 @@ class K8sProjectNamespaceBindingSerializer(serializers.ModelSerializer):
 
 class K8sAuditLogSerializer(serializers.ModelSerializer):
     operator_name = serializers.SerializerMethodField()
+    operator_avatar_url = UserAvatarUrlField(source="operator")
     project_name = serializers.SerializerMethodField()
 
     class Meta:
@@ -285,6 +287,7 @@ class K8sAuditLogSerializer(serializers.ModelSerializer):
             "project_name",
             "operator",
             "operator_name",
+            "operator_avatar_url",
             "source",
             "task_id",
             "namespace",

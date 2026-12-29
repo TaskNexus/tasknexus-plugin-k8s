@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import {
+  Avatar,
   Badge,
   Button,
   DataTable,
@@ -1210,7 +1211,19 @@ export function AuditTableView({
     {
       key: 'operator',
       title: '操作人',
-      render: (log) => <span className="text-text-primary">{log.operator_name}</span>,
+      render: (log) => (
+        <span className="inline-flex items-center gap-1.5 text-text-primary">
+          {log.operator ? (
+            <Avatar
+              name={log.operator_name}
+              src={log.operator_avatar_url}
+              size={16}
+              className="rounded-full"
+            />
+          ) : null}
+          <span>{log.operator_name}</span>
+        </span>
+      ),
     },
     {
       key: 'source',

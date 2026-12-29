@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Avatar,
   Badge,
   Button,
   CodeEditor,
@@ -210,7 +211,18 @@ function AuditDiffDockContent({ auditLog }: { auditLog: K8sAuditLogItem }) {
           </span>
         </div>
         <div className="flex items-center gap-2 text-text-tertiary tabular-nums">
-          <span>操作人：{auditLog.operator_name}</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span>操作人：</span>
+            {auditLog.operator ? (
+              <Avatar
+                name={auditLog.operator_name}
+                src={auditLog.operator_avatar_url}
+                size={16}
+                className="rounded-full"
+              />
+            ) : null}
+            <span>{auditLog.operator_name}</span>
+          </span>
           <span>·</span>
           <span>来源：{auditLog.source}</span>
           <span>·</span>
