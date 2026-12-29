@@ -1,7 +1,7 @@
 {
   "id": "k8s",
   "name": "Kubernetes",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "企业级 Kubernetes 多集群管理、项目命名空间隔离、工作负载与实时排障（SSE 日志 / Web Exec 终端）、CI/CD 工作流原生组件与 AI MCP 运维诊断插件。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-k8s",
@@ -46,42 +46,43 @@
   ],
   "api_mounts": [
     "/api/k8s",
-    "/api/stream/k8s"
+    "/api/stream/k8s",
+    "/api/projects/*/k8s"
   ],
   "components": [
     {
       "code": "k8s_set_image",
       "name": "更新容器镜像",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "0.8.3",
       "description": "对工作负载执行 Strategic Merge 镜像更新"
     },
     {
       "code": "k8s_rollout",
       "name": "工作负载滚动更新",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "0.8.3",
       "description": "执行工作负载重启、回滚或扩缩容"
     },
     {
       "code": "k8s_run_job",
       "name": "运行一次性 Job",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "0.8.3",
       "description": "提交 Kubernetes Job 并等待完成"
     },
     {
       "code": "k8s_apply_manifest",
       "name": "应用 YAML 清单",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "0.8.3",
       "description": "向目标集群声明式应用 YAML 资源"
     },
     {
       "code": "k8s_wait_ready",
       "name": "等待工作负载就绪",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "0.8.3",
       "description": "等待目标工作负载副本全部 Ready"
     }
   ],
