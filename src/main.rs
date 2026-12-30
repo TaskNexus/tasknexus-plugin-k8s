@@ -6,8 +6,53 @@ use sqlx::postgres::PgPoolOptions;
 use tasknexus_plugin_k8s::{K8sPluginState, build_service, ensure_rustls_crypto_provider};
 use tracing::info;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn resolve_worker_threads() -> usize {
+    std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|count| *count >= 1 && *count <= 16)
+        .unwrap_or(2)
+}
+
+fn resolve_db_max_connections(default_connections: u32) -> u32 {
+    std::env::var("PLUGIN_DB_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|count| *count >= 1 && *count <= 32)
+        .unwrap_or(default_connections)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let worker_threads = resolve_worker_threads();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(worker_threads.saturating_mul(2).max(4))
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     ensure_rustls_crypto_provider();
     tracing_subscriber::fmt().init();
     let bind_address: SocketAddr = std::env::var("PLUGIN_BIND_ADDR")
@@ -19,7 +64,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host_url = std::env::var("TASKNEXUS_HOST_URL").unwrap_or_default();
     let internal_token = std::env::var("PLUGIN_INTERNAL_TOKEN").unwrap_or_default();
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(resolve_db_max_connections(4))
+        .idle_timeout(std::time::Duration::from_secs(300))
         .connect(&database_url)
         .await?;
     let state = Arc::new(K8sPluginState::new(pool, host_url, internal_token));
@@ -30,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         ServiceExt::<axum::extract::Request>::into_make_service(service),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
 }
