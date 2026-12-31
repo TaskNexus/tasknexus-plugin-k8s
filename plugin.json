@@ -1,7 +1,7 @@
 {
   "id": "k8s",
   "name": "Kubernetes",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "description": "企业级 Kubernetes 多集群管理、项目命名空间隔离、工作负载与实时排障（SSE 日志 / Web Exec 终端）、CI/CD 工作流原生组件与 AI MCP 运维诊断插件。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-k8s",
@@ -210,7 +210,7 @@
       "code": "k8s_set_image",
       "name": "K8s 更新工作负载镜像",
       "category": "Kubernetes",
-      "version": "0.8.6",
+      "version": "0.8.7",
       "description": "更新 Deployment/StatefulSet/DaemonSet 指定容器镜像，支持等待 Rollout 就绪与超时自动回滚。",
       "inputs_schema": {
         "type": "object",
@@ -289,7 +289,7 @@
       "code": "k8s_rollout",
       "name": "K8s 工作负载发布控制",
       "category": "Kubernetes",
-      "version": "0.8.6",
+      "version": "0.8.7",
       "description": "对 Kubernetes 工作负载执行滚动重启、历史版本回滚或副本数扩缩容。",
       "inputs_schema": {
         "type": "object",
@@ -354,7 +354,7 @@
       "code": "k8s_run_job",
       "name": "K8s 运行一次性 Job",
       "category": "Kubernetes",
-      "version": "0.8.6",
+      "version": "0.8.7",
       "description": "从现有 Deployment 模板派生或使用自定义 YAML 运行一次性 Job（如数据库迁移），支持 Annotation 指纹幂等跳过与日志收集。",
       "inputs_schema": {
         "type": "object",
@@ -451,7 +451,7 @@
       "code": "k8s_apply_manifest",
       "name": "K8s 应用 YAML 清单",
       "category": "Kubernetes",
-      "version": "0.8.6",
+      "version": "0.8.7",
       "description": "应用多文档 Kubernetes YAML 清单，支持 Server-Side Dry-Run 预检与 YAML Diff 输出。",
       "inputs_schema": {
         "type": "object",
@@ -497,7 +497,7 @@
       "code": "k8s_wait_ready",
       "name": "K8s 等待工作负载就绪",
       "category": "Kubernetes",
-      "version": "0.8.6",
+      "version": "0.8.7",
       "description": "轮询等待目标工作负载全部副本达到就绪状态，作为发布后的健康检查门禁。",
       "inputs_schema": {
         "type": "object",

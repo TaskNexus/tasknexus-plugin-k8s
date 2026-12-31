@@ -573,10 +573,7 @@ pub async fn sync_gitlab_source(
             continue;
         }
         if source.missing_context_policy == "delete" {
-            let _ = sqlx::query("DELETE FROM public.k8s_k8scluster WHERE id = $1")
-                .bind(stale_cluster.id)
-                .execute(&state.pool)
-                .await;
+            let _ = crate::deletion::purge_k8s_cluster(&state.pool, stale_cluster.id).await;
             deleted_names.push(context_name.clone());
         } else if source.missing_context_policy == "disable" && stale_cluster.enabled {
             let _ = sqlx::query(

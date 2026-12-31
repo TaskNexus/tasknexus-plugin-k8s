@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "tasknexus-plugin-k8s"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "axum",
  "base64 0.22.1",

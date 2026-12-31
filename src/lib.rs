@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cleanup;
 pub mod components;
+pub mod deletion;
 pub mod gitlab_sync;
 pub mod k8s_client;
 pub mod kubeconfig;
@@ -37,6 +38,8 @@ use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 use uuid::Uuid;
+
+pub use deletion::ensure_fk_on_delete_policies;
 
 use crate::auth::{
     AuthenticatedCaller, assert_namespace_allowed, assert_production_confirmation,
@@ -833,7 +836,7 @@ pub fn build_router(state: Arc<K8sPluginState>) -> Router {
             get(get_cluster)
                 .put(update_cluster)
                 .patch(update_cluster)
-                .delete(delete_cluster),
+                .delete(deletion::delete_cluster),
         )
         .route("/api/k8s/clusters/{cluster_id}/test", post(test_cluster))
         .route(
@@ -918,7 +921,7 @@ pub fn build_router(state: Arc<K8sPluginState>) -> Router {
             get(get_sync_source)
                 .put(update_sync_source)
                 .patch(update_sync_source)
-                .delete(delete_sync_source),
+                .delete(deletion::delete_sync_source),
         )
         .route(
             "/api/k8s/sync-sources/{source_id}/sync",
@@ -1452,55 +1455,6 @@ async fn update_cluster(
         }
         Err((status, message)) => error_response(status, message),
     }
-}
-
-async fn delete_cluster(
-    State(state): State<Arc<K8sPluginState>>,
-    headers: HeaderMap,
-    Path(cluster_id): Path<i64>,
-) -> Response {
-    let caller = match authenticate_request(&state.pool, &headers).await {
-        Ok(authenticated) => authenticated,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err((status, message)) =
-        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
-    {
-        return error_response(status, message);
-    }
-    let cluster = match fetch_cluster_by_id(&state.pool, cluster_id).await {
-        Ok(record) => record,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err(error) = sqlx::query("DELETE FROM public.k8s_k8scluster WHERE id = $1")
-        .bind(cluster_id)
-        .execute(&state.pool)
-        .await
-    {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("删除 Kubernetes 集群失败：{error}"),
-        );
-    }
-    state
-        .record_audit(
-            None,
-            None,
-            Some(caller.id),
-            "console",
-            None,
-            "",
-            "K8sCluster",
-            &cluster.slug,
-            "cluster.delete",
-            &format!("移除集群 {}", cluster.name),
-            "",
-            "",
-            true,
-            "",
-        )
-        .await;
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn test_cluster(
@@ -4107,55 +4061,6 @@ async fn update_sync_source(
         }
         Err((status, message)) => error_response(status, message),
     }
-}
-
-async fn delete_sync_source(
-    State(state): State<Arc<K8sPluginState>>,
-    headers: HeaderMap,
-    Path(source_id): Path<i64>,
-) -> Response {
-    let caller = match authenticate_request(&state.pool, &headers).await {
-        Ok(authenticated) => authenticated,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err((status, message)) =
-        require_k8s_permission(&state.pool, &caller, "k8s.manage", None).await
-    {
-        return error_response(status, message);
-    }
-    let existing = match fetch_sync_source_json(&state.pool, source_id).await {
-        Ok(item) => item,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err(error) = sqlx::query("DELETE FROM public.k8s_k8sgitlabsyncsource WHERE id = $1")
-        .bind(source_id)
-        .execute(&state.pool)
-        .await
-    {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("删除 GitLab 同步源失败：{error}"),
-        );
-    }
-    state
-        .record_audit(
-            None,
-            None,
-            Some(caller.id),
-            "console",
-            None,
-            "",
-            "K8sGitLabSyncSource",
-            existing["slug"].as_str().unwrap_or(""),
-            "gitlab_sync.delete",
-            &format!("移除 GitLab 同步源 {}", existing["name"].as_str().unwrap_or("")),
-            "",
-            "",
-            true,
-            "",
-        )
-        .await;
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn trigger_sync_source(

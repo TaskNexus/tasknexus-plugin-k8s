@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use axum::ServiceExt;
 use sqlx::postgres::PgPoolOptions;
-use tasknexus_plugin_k8s::{K8sPluginState, build_service, ensure_rustls_crypto_provider};
+use tasknexus_plugin_k8s::{
+    K8sPluginState, build_service, ensure_fk_on_delete_policies, ensure_rustls_crypto_provider,
+};
 use tracing::info;
 
 fn resolve_worker_threads() -> usize {
@@ -68,6 +70,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .idle_timeout(std::time::Duration::from_secs(300))
         .connect(&database_url)
         .await?;
+    ensure_fk_on_delete_policies(&pool).await?;
     let state = Arc::new(K8sPluginState::new(pool, host_url, internal_token));
     let service = build_service(state);
     let listener = tokio::net::TcpListener::bind(bind_address).await?;
